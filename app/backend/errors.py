@@ -36,6 +36,10 @@ ERROR_MESSAGES: dict[str, str] = {
     "CONFIG_ERROR": "The service is temporarily misconfigured.",
     "FORBIDDEN": "Access denied or link expired.",
     "NOT_FOUND": "The requested resource was not found or has expired.",
+    "IDEMPOTENCY_CONFLICT": "A request with this Idempotency-Key is already in progress.",
+    "IMAGES_DISABLED": "Image generation is temporarily disabled.",
+    "CIRCUIT_OPEN": "This upstream service is temporarily unavailable. Please try again shortly.",
+    "MAINTENANCE_MODE": "The service is temporarily in maintenance mode. Please try again later.",
 }
 
 _UPSTREAM_CODE_MAP: dict[str, str] = {
@@ -48,9 +52,10 @@ _UPSTREAM_CODE_MAP: dict[str, str] = {
     "CONFIG_ERROR": "CONFIG_ERROR",
     "IMAGE_FAILED": "UPSTREAM_IMAGE_ERROR",
     "UPSTREAM_IMAGE_ERROR": "UPSTREAM_IMAGE_ERROR",
+    "CIRCUIT_OPEN": "CIRCUIT_OPEN",
 }
 
-_ALLOWED_EXTRA_KEYS = frozenset({"reset_in_seconds", "kind", "retry_after", "retry_after_s"})
+_ALLOWED_EXTRA_KEYS = frozenset({"reset_in_seconds", "kind", "retry_after", "retry_after_s", "reason"})
 
 
 def generate_request_id() -> str:

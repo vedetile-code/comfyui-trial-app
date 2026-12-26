@@ -17,6 +17,7 @@ import websockets
 from websockets.exceptions import PayloadTooBig
 
 from backend.config import Settings, load_settings
+from backend.providers.circuit_breaker import CircuitBreaker, CircuitOpenError
 
 logger = logging.getLogger("backend.providers.comfy_client")
 
@@ -143,15 +144,20 @@ class ComfyClient:
             self.total_timeout = float(cfg.comfy_timeout)
             self.auth_token = cfg.comfy_auth_token
             self.max_image_bytes = int(cfg.max_image_bytes)
+            cb_thresh = int(cfg.cb_failure_threshold)
+            cb_timeout = float(cfg.cb_recovery_timeout_s)
         else:
             self.http_url = os.getenv("COMFY_HTTP_URL", "http://127.0.0.1:8188").rstrip("/")
             ws = os.getenv("COMFY_WS_URL", "").strip()
             self.total_timeout = float(os.getenv("COMFY_TIMEOUT", "90"))
             self.auth_token = os.getenv("COMFY_AUTH_TOKEN", "").strip()
             self.max_image_bytes = int(os.getenv("MAX_IMAGE_BYTES", str(12 * 1024 * 1024)))
+            cb_thresh = int(os.getenv("CB_FAILURE_THRESHOLD", "3"))
+            cb_timeout = float(os.getenv("CB_RECOVERY_TIMEOUT_S", "30.0"))
         self.ws_base = (http_to_ws(ws) if ws else http_to_ws(self.http_url)).removesuffix("/ws")
         self.drain = 3.0
         self.terminal_node = "10"
+        self.breaker = CircuitBreaker("comfyui", failure_threshold=cb_thresh, recovery_timeout_s=cb_timeout)
 
     def _auth_headers(self) -> dict[str, str]:
         if self.auth_token:
@@ -227,6 +233,8 @@ class ComfyClient:
         wf, width, height = self._build(prompt, aspect_ratio, seed)
         client_id = uuid.uuid4().hex
         deadline = time.monotonic() + self.total_timeout
+        if not self.breaker.allow_request():
+            raise CircuitOpenError("comfyui", retry_after_s=self.breaker.retry_after_s())
         state = job_state if job_state is not None else JobState()
         headers = self._auth_headers()
         ws_max_size = self.max_image_bytes + 64
@@ -324,12 +332,15 @@ class ComfyClient:
                 if captured_png is None:
                     raise ComfyExecutionError("No image bytes received from ComfyUI.")
                 state.completed = True
+                self.breaker.record_success()
                 return captured_png, seed, width, height
         except ComfyExecutionError:
+            self.breaker.record_failure()
             raise
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            self.breaker.record_failure()
             raise ComfyExecutionError(f"Could not reach ComfyUI at {self.http_url}: {e}") from e
         finally:
             if state.prompt_id and not state.completed:

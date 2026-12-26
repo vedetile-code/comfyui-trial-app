@@ -4,6 +4,7 @@ import json
 import logging
 import random
 import re
+import time
 from contextlib import asynccontextmanager
 from typing import Literal, Sequence
 
@@ -12,10 +13,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from fastapi import FastAPI, Request, Response
-from starlette.types import ASGIApp, Receive, Scope, Send
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from backend.config import log_redacted_summary, settings
 from backend.errors import (
@@ -25,10 +26,27 @@ from backend.errors import (
     map_upstream_code,
 )
 from backend.limits import ImageJobQueue, MaxBodySizeMiddleware, QueueFullError, iter_queue_with_heartbeat
+from backend.observability import (
+    MetricsMiddleware,
+    comfy_seconds,
+    configure_json_logging,
+    daily_image_budget_remaining,
+    format_prompt_for_log,
+    gpu_seconds_total,
+    queue_depth,
+    refunds_total,
+    render_metrics,
+    safety_blocked_total,
+    trial_exhausted_total,
+    verify_metrics_auth,
+)
+from backend.providers.circuit_breaker import CircuitOpenError
 from backend.providers.comfy_client import ComfyClient, ComfyExecutionError, JobState
 from backend.providers.llm_router import LLMRouter
+from backend.security.admin_flags import AdminFlagsStore
 from backend.security.age_gate import AGE_TTL_SECONDS, AgeGate, get_age_verification_provider
 from backend.security.headers import SecurityHeadersMiddleware
+from backend.security.idempotency import IdempotencyStore, validate_idempotency_key
 from backend.security.image_store import ImageStore
 from backend.security.safety_guard import ContentMode, SafetyGuard
 from backend.security.trial_manager import (
@@ -36,11 +54,13 @@ from backend.security.trial_manager import (
     ConsumeReceipt,
     PowRequired,
     RateLimited,
+    RedisBackend,
     ServerBusy,
     TrialExhausted,
     TrialManager,
 )
 
+configure_json_logging(settings.log_level)
 logger = logging.getLogger("backend.main")
 
 origins = list(settings.frontend_origins)
@@ -49,13 +69,16 @@ guard = SafetyGuard()
 trial = TrialManager(settings)
 age_gate = AgeGate(trial.secret, previous_secret=trial.previous_secret)
 age_provider = get_age_verification_provider(settings.age_verification_provider)
-router = LLMRouter()
+router = LLMRouter(settings)
 comfy = ComfyClient(settings)
 image_store = ImageStore(settings, secret=trial.secret, previous_secret=trial.previous_secret)
 image_queue = ImageJobQueue(
     max_concurrent=settings.max_concurrent_images,
     max_queue_size=settings.max_image_queue_size,
 )
+admin_flags = AdminFlagsStore(settings)
+idempotency_store = IdempotencyStore(settings)
+daily_image_budget_remaining.set(settings.global_image_budget_per_day)
 
 ALLOWED_ASPECT_RATIOS = ("1:1", "16:9", "9:16", "4:5")
 MAX_TOOL_PROMPT_LEN = 2000
@@ -116,12 +139,17 @@ class CSRFOriginMiddleware:
     """Pure ASGI middleware enforcing R15 CSRF + Origin checks on state-changing HTTP methods."""
 
     _MUTATING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+    _EXEMPT_PATHS = frozenset({"/admin/flags"})
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope.get("method", "").upper() not in self._MUTATING:
+        if (
+            scope["type"] != "http"
+            or scope.get("method", "").upper() not in self._MUTATING
+            or scope.get("path") in self._EXEMPT_PATHS
+        ):
             await self.app(scope, receive, send)
             return
 
@@ -162,11 +190,13 @@ app.add_middleware(
         "X-Age-Token",
         "X-PoW-Challenge",
         "X-PoW-Solution",
+        "Idempotency-Key",
         "Authorization",
         "X-Request-ID",
     ],
     expose_headers=["X-Request-ID"],
 )
+app.add_middleware(MetricsMiddleware)
 app.add_middleware(RequestIDMiddleware)
 app.add_middleware(SecurityHeadersMiddleware, get_settings=lambda: settings)
 
@@ -190,12 +220,19 @@ class AgeConfirmRequest(BaseModel):
     website: str | None = None
 
 
+class AdminFlagsPatch(BaseModel):
+    images_disabled: bool | None = None
+    unfiltered_disabled: bool | None = None
+    maintenance_mode: bool | None = None
+
+
 def sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 def exhausted(e: TrialExhausted) -> JSONResponse:
     rid = get_request_id()
+    trial_exhausted_total.labels(kind=e.cost_type).inc()
     return JSONResponse(
         {
             "error": "TRIAL_EXHAUSTED",
@@ -216,6 +253,109 @@ def copy_cookies(src: Response, dst: Response) -> None:
 @app.get("/api/health")
 async def health():
     return {"ok": True, "provider": router.provider}
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok"}
+
+
+@app.get("/readyz")
+async def readyz():
+    checks: dict[str, dict] = {}
+    ready = True
+
+    # 1. Redis check (if configured)
+    if isinstance(trial.backend, RedisBackend) or settings.redis_url:
+        redis_ok = False
+        redis_detail: dict[str, object] = {"configured": True}
+        if isinstance(trial.backend, RedisBackend):
+            redis_ok = await trial.backend.ping()
+            redis_detail["ok"] = redis_ok
+            if redis_ok:
+                try:
+                    cfg_map = await trial.backend._r.config_get("maxmemory-policy")
+                    policy = None
+                    if isinstance(cfg_map, dict):
+                        policy = cfg_map.get("maxmemory-policy")
+                    if policy:
+                        redis_detail["maxmemory_policy"] = policy
+                        if policy not in ("noeviction", "volatile-ttl"):
+                            redis_detail["maxmemory_policy_warning"] = (
+                                f"Redis maxmemory-policy is {policy!r}; recommended 'noeviction' or 'volatile-ttl' "
+                                "to avoid silently evicting quota keys."
+                            )
+                except Exception:
+                    redis_detail["maxmemory_policy"] = "unavailable"
+        else:
+            redis_detail["ok"] = False
+        checks["redis"] = redis_detail
+        if not redis_ok:
+            ready = False
+    else:
+        checks["redis"] = {"configured": False, "ok": True, "backend": "memory"}
+
+    # 2. LLM provider readiness
+    llm_ok, llm_detail = await router.health()
+    checks["llm"] = {"ok": llm_ok, **llm_detail}
+    if not llm_ok:
+        ready = False
+
+    # 3. ComfyUI /system_stats reachability
+    comfy_ok, comfy_info = await comfy.health()
+    checks["comfyui"] = {
+        "ok": comfy_ok,
+        "detail": comfy_info,
+        "circuit_state": comfy.breaker.state.value,
+    }
+    if not comfy_ok:
+        ready = False
+
+    # 4. Moderation stage 2 state (Decision 5)
+    if settings.moderation_model:
+        checks["moderation_stage2"] = {"status": "enabled", "model": settings.moderation_model}
+    else:
+        checks["moderation_stage2"] = {"status": "disabled"}
+
+    payload = {
+        "status": "ready" if ready else "not_ready",
+        "checks": checks,
+    }
+    return JSONResponse(payload, status_code=200 if ready else 503)
+
+
+@app.get("/metrics")
+async def metrics(request: Request):
+    rid = get_request_id()
+    if not verify_metrics_auth(request, settings):
+        return JSONResponse(make_sse_error("FORBIDDEN", rid), status_code=403)
+    body, content_type = render_metrics()
+    return Response(content=body, media_type=content_type)
+
+
+@app.get("/admin/flags")
+async def get_admin_flags(request: Request):
+    rid = get_request_id()
+    ok, status_code, err_code, retry_after = admin_flags.authorize_request(request, settings)
+    if not ok:
+        headers = {"Retry-After": str(retry_after)} if retry_after else None
+        extra = {"retry_after_s": retry_after} if retry_after else None
+        return JSONResponse(make_sse_error(err_code, rid, extra=extra), status_code=status_code, headers=headers)
+    state = await admin_flags.get_flags()
+    return JSONResponse({"flags": state.to_dict(), "request_id": rid})
+
+
+@app.post("/admin/flags")
+async def post_admin_flags(body: AdminFlagsPatch, request: Request):
+    rid = get_request_id()
+    ok, status_code, err_code, retry_after = admin_flags.authorize_request(request, settings)
+    if not ok:
+        headers = {"Retry-After": str(retry_after)} if retry_after else None
+        extra = {"retry_after_s": retry_after} if retry_after else None
+        return JSONResponse(make_sse_error(err_code, rid, extra=extra), status_code=status_code, headers=headers)
+    state = await admin_flags.update_flags(body.model_dump(exclude_none=True))
+    logger.warning("admin_flags_updated", extra={"flags": state.to_dict()})
+    return JSONResponse({"flags": state.to_dict(), "request_id": rid})
 
 
 @app.get("/api/image/{image_id}")
@@ -282,6 +422,19 @@ async def age_confirm(body: AgeConfirmRequest, request: Request):
         return csrf_err
 
     rid = get_request_id()
+    flags = await admin_flags.get_flags()
+    if flags.maintenance_mode:
+        return JSONResponse(
+            make_sse_error("SERVER_BUSY", rid, extra={"reason": "maintenance", "retry_after_s": 60}),
+            status_code=503,
+            headers={"Retry-After": "60"},
+        )
+    if flags.unfiltered_disabled:
+        return JSONResponse(
+            make_sse_error("SERVER_BUSY", rid, extra={"reason": "unfiltered_disabled"}),
+            status_code=503,
+        )
+
     verified, reason_code = await age_provider.verify(request, body.model_dump())
     if not verified:
         return JSONResponse(make_sse_error(reason_code, rid), status_code=400)
@@ -315,6 +468,22 @@ async def chat(body: ChatRequest, request: Request):
         return csrf_err
 
     rid = get_request_id()
+
+    # Phase F: Admin kill switch — maintenance mode
+    flags = await admin_flags.get_flags()
+    if flags.maintenance_mode:
+        return JSONResponse(
+            make_sse_error("SERVER_BUSY", rid, extra={"reason": "maintenance", "retry_after_s": 60}),
+            status_code=503,
+            headers={"Retry-After": "60"},
+        )
+
+    # Phase F: Validate optional Idempotency-Key header
+    try:
+        idem_key = validate_idempotency_key(request.headers.get("idempotency-key"))
+    except ValueError:
+        return JSONResponse(make_sse_error("BAD_REQUEST", rid), status_code=400)
+
     try:
         await trial.check_subnet_rate_limit(request, "chat")
     except RateLimited as e:
@@ -353,20 +522,52 @@ async def chat(body: ChatRequest, request: Request):
                 headers={"Retry-After": str(e.retry_after_s)},
             )
 
-    # R2: Server-side age gate — silently downgrade unfiltered_18_plus without valid age_ok token bound to tid
+    # R2 + Phase F: Server-side age gate + unfiltered_disabled kill switch
     effective_mode: ContentMode = body.content_mode
     if effective_mode == "unfiltered_18_plus":
-        if not existing_tid or not age_gate.is_verified(request, existing_tid):
+        if flags.unfiltered_disabled or not existing_tid or not age_gate.is_verified(request, existing_tid):
             effective_mode = "standard"
 
     _, ident, net_digest = trial.identity_for_tid(tid, request)
+
+    # Phase F: Idempotency check BEFORE consuming credits
+    if idem_key is not None:
+        idem_res = await idempotency_store.begin(ident, idem_key)
+        if idem_res.status == "in_flight":
+            res = JSONResponse(make_sse_error("IDEMPOTENCY_CONFLICT", rid), status_code=409)
+            copy_cookies(tmp, res)
+            return res
+        if idem_res.status == "completed" and idem_res.cached_events is not None:
+            cached = list(idem_res.cached_events)
+
+            async def replay_gen():
+                for frame in cached:
+                    yield frame
+
+            res = StreamingResponse(
+                replay_gen(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    "Connection": "keep-alive",
+                    "X-Idempotent-Replay": "true",
+                },
+            )
+            copy_cookies(tmp, res)
+            return res
+
     try:
         status, _ = await trial.consume_for_identity(tid, ident, net_digest, "chat")
     except TrialExhausted as e:
+        if idem_key is not None:
+            await idempotency_store.release(ident, idem_key)
         res = exhausted(e)
         copy_cookies(tmp, res)
         return res
     except ServerBusy as e:
+        if idem_key is not None:
+            await idempotency_store.release(ident, idem_key)
         res = JSONResponse(
             make_sse_error("SERVER_BUSY", rid, extra={"retry_after_s": e.retry_after_s}),
             status_code=503,
@@ -384,6 +585,7 @@ async def chat(body: ChatRequest, request: Request):
         decision_raw = guard.evaluate(msg.content, effective_mode)
         if decision_raw.action == "block":
             history_block_code = decision_raw.error_code or "SAFETY_BLOCKED"
+            safety_blocked_total.labels(rule=decision_raw.category or history_block_code).inc()
             break
         if decision_raw.action == "support" and msg.role == "user" and idx == len(body.messages) - 1:
             support_reply = decision_raw.support_message
@@ -393,15 +595,33 @@ async def chat(body: ChatRequest, request: Request):
             decision_clean = guard.evaluate(cleaned_content, effective_mode)
             if decision_clean.action == "block":
                 history_block_code = decision_clean.error_code or "SAFETY_BLOCKED"
+                safety_blocked_total.labels(rule=decision_clean.category or history_block_code).inc()
                 break
         sanitized_history.append({"role": msg.role, "content": cleaned_content})
 
     last_user = next((m["content"] for m in reversed(sanitized_history) if m["role"] == "user"), "")
+    logger.info(
+        "chat_request_accepted",
+        extra={
+            "effective_mode": effective_mode,
+            "provider": router.provider,
+            **format_prompt_for_log(last_user, log_prompts=settings.log_prompts),
+        },
+    )
 
     async def gen():
+        recorded_frames: list[str] = []
+        completed_cleanly = False
+
+        def emit(event: str, data: dict) -> str:
+            frame = sse(event, data)
+            if idem_key is not None:
+                recorded_frames.append(frame)
+            return frame
+
         try:
             async with asyncio.timeout(settings.request_deadline_s):
-                yield sse(
+                yield emit(
                     "session",
                     {
                         "trial": status.to_dict(),
@@ -412,13 +632,15 @@ async def chat(body: ChatRequest, request: Request):
                     },
                 )
                 if history_block_code is not None:
-                    yield sse("error", make_sse_error(history_block_code, rid))
-                    yield sse("done", {})
+                    yield emit("error", make_sse_error(history_block_code, rid))
+                    yield emit("done", {})
+                    completed_cleanly = True
                     return
 
                 if support_reply is not None:
-                    yield sse("token", {"text": support_reply})
-                    yield sse("done", {})
+                    yield emit("token", {"text": support_reply})
+                    yield emit("done", {})
+                    completed_cleanly = True
                     return
 
                 tool_call: dict | None = None
@@ -435,21 +657,25 @@ async def chat(body: ChatRequest, request: Request):
                         token_window = (token_window + chunk_text)[-STREAM_MOD_WINDOW_CHARS:]
                         out_dec = guard.evaluate(token_window, effective_mode)
                         if out_dec.action == "block":
-                            logger.warning("stream_output_blocked rid=%s category=%s", rid, out_dec.category)
-                            yield sse("error", make_sse_error(out_dec.error_code or "SAFETY_BLOCKED", rid))
-                            yield sse("done", {})
+                            safety_blocked_total.labels(rule=out_dec.category or "stream_output").inc()
+                            logger.warning("stream_output_blocked", extra={"category": out_dec.category})
+                            yield emit("error", make_sse_error(out_dec.error_code or "SAFETY_BLOCKED", rid))
+                            yield emit("done", {})
+                            completed_cleanly = True
                             return
-                        yield sse("token", {"text": chunk_text})
+                        yield emit("token", {"text": chunk_text})
                     elif t == "thinking":
                         chunk_text = str(ev.get("text") or "")
                         think_window = (think_window + chunk_text)[-STREAM_MOD_WINDOW_CHARS:]
                         out_dec = guard.evaluate(think_window, effective_mode)
                         if out_dec.action == "block":
-                            logger.warning("stream_thinking_blocked rid=%s category=%s", rid, out_dec.category)
-                            yield sse("error", make_sse_error(out_dec.error_code or "SAFETY_BLOCKED", rid))
-                            yield sse("done", {})
+                            safety_blocked_total.labels(rule=out_dec.category or "stream_thinking").inc()
+                            logger.warning("stream_thinking_blocked", extra={"category": out_dec.category})
+                            yield emit("error", make_sse_error(out_dec.error_code or "SAFETY_BLOCKED", rid))
+                            yield emit("done", {})
+                            completed_cleanly = True
                             return
-                        yield sse("thinking", {"text": chunk_text})
+                        yield emit("thinking", {"text": chunk_text})
                     elif t == "tool_call":
                         # R4: Ignore any tool other than generate_visual_asset; cap to 1 tool call per turn
                         if ev.get("name") == "generate_visual_asset" and tool_call_count < MAX_TOOL_CALLS_PER_TURN:
@@ -459,12 +685,21 @@ async def chat(body: ChatRequest, request: Request):
                                 tool_call_count += 1
                     elif t == "error":
                         raw_code = str(ev.get("code") or "UPSTREAM_LLM_ERROR")
-                        logger.error("upstream_llm_error rid=%s code=%s detail=%s", rid, raw_code, ev.get("message"))
-                        yield sse("error", make_sse_error(map_upstream_code(raw_code), rid))
-                        yield sse("done", {})
+                        logger.error("upstream_llm_error", extra={"code": raw_code, "detail": ev.get("message")})
+                        yield emit("error", make_sse_error(map_upstream_code(raw_code), rid))
+                        yield emit("done", {})
+                        completed_cleanly = True
                         return
 
                 if tool_call is not None:
+                    # Phase F: Admin kill switch — images_disabled (no image credit charged)
+                    live_flags = await admin_flags.get_flags()
+                    if live_flags.images_disabled:
+                        yield emit("error", make_sse_error("IMAGES_DISABLED", rid))
+                        yield emit("done", {})
+                        completed_cleanly = True
+                        return
+
                     prompt = str(tool_call.get("prompt") or last_user).strip()[:MAX_TOOL_PROMPT_LEN]
                     ar = tool_call.get("aspect_ratio")
                     ar = ar if ar in ALLOWED_ASPECT_RATIOS else body.aspect_ratio
@@ -474,13 +709,31 @@ async def chat(body: ChatRequest, request: Request):
                     # R4: Moderate final tool prompt with stage 1 + optional stage 2 BEFORE tool_start
                     s1 = guard.evaluate(prompt, effective_mode, is_image_intent=True)
                     if s1.action != "allow":
-                        yield sse("error", make_sse_error(s1.error_code or "SAFETY_BLOCKED", rid))
-                        yield sse("done", {})
+                        safety_blocked_total.labels(rule=s1.category or "image_prompt_s1").inc()
+                        yield emit("error", make_sse_error(s1.error_code or "SAFETY_BLOCKED", rid))
+                        yield emit("done", {})
+                        completed_cleanly = True
                         return
                     s2 = await guard.check_stage2(prompt, effective_mode)
                     if s2.action != "allow":
-                        yield sse("error", make_sse_error(s2.error_code or "SAFETY_BLOCKED", rid))
-                        yield sse("done", {})
+                        safety_blocked_total.labels(rule=s2.category or "image_prompt_s2").inc()
+                        yield emit("error", make_sse_error(s2.error_code or "SAFETY_BLOCKED", rid))
+                        yield emit("done", {})
+                        completed_cleanly = True
+                        return
+
+                    # Phase F: Fast-fail before queuing/charging if ComfyUI breaker is open
+                    if comfy.breaker.is_open:
+                        yield emit(
+                            "error",
+                            make_sse_error(
+                                "CIRCUIT_OPEN",
+                                rid,
+                                extra={"retry_after_s": max(1, int(comfy.breaker.retry_after_s()) + 1)},
+                            ),
+                        )
+                        yield emit("done", {})
+                        completed_cleanly = True
                         return
 
                     q: asyncio.Queue = asyncio.Queue()
@@ -492,10 +745,14 @@ async def chat(body: ChatRequest, request: Request):
                             return
                         refund_task = asyncio.create_task(trial.refund(rcpt))
                         try:
-                            await asyncio.shield(refund_task)
+                            removed = await asyncio.shield(refund_task)
+                            if removed:
+                                refunds_total.inc()
                         except asyncio.CancelledError:
                             try:
-                                await asyncio.wait_for(refund_task, timeout=5.0)
+                                removed = await asyncio.wait_for(refund_task, timeout=5.0)
+                                if removed:
+                                    refunds_total.inc()
                             except Exception:
                                 pass
                             raise
@@ -507,9 +764,11 @@ async def chat(body: ChatRequest, request: Request):
                         receipt: ConsumeReceipt | None = None
                         try:
                             async with image_queue.acquire(ident):
+                                queue_depth.set(image_queue.running_count + image_queue.queued_count)
                                 try:
                                     st2, receipt = await trial.consume_for_identity(tid, ident, net_digest, "image")
                                 except TrialExhausted as e:
+                                    trial_exhausted_total.labels(kind=e.cost_type).inc()
                                     await q.put(
                                         (
                                             "error",
@@ -522,6 +781,7 @@ async def chat(body: ChatRequest, request: Request):
                                     )
                                     return
                                 except CapacityReached as e:
+                                    daily_image_budget_remaining.set(0)
                                     await q.put(
                                         (
                                             "error",
@@ -557,6 +817,7 @@ async def chat(body: ChatRequest, request: Request):
                                         },
                                     )
                                 )
+                                t0 = time.monotonic()
                                 try:
                                     if "generate_image" in getattr(comfy, "__dict__", {}):
                                         data_url, s, w, h = await comfy.generate_image(prompt, ar, seed, cb)
@@ -570,6 +831,9 @@ async def chat(body: ChatRequest, request: Request):
                                             cb,
                                             job_state=job_state,
                                         )
+                                    elapsed = max(0.0, time.monotonic() - t0)
+                                    comfy_seconds.observe(elapsed)
+                                    gpu_seconds_total.inc(elapsed)
                                     img_payload: dict = {
                                         "seed": s,
                                         "width": w,
@@ -594,26 +858,39 @@ async def chat(body: ChatRequest, request: Request):
                                         img_payload["image"] = f"data:image/png;base64,{b64}"
                                     receipt = None
                                     await q.put(("image_complete", img_payload))
+                                except CircuitOpenError as e:
+                                    if receipt is not None:
+                                        await _shielded_refund(receipt)
+                                        receipt = None
+                                    await q.put(
+                                        (
+                                            "error",
+                                            make_sse_error(
+                                                "CIRCUIT_OPEN",
+                                                rid,
+                                                extra={"retry_after_s": max(1, int(e.retry_after_s) + 1)},
+                                            ),
+                                        )
+                                    )
                                 except asyncio.CancelledError:
-                                    # R6 refund policy:
-                                    # - Timeout/deadline (not client disconnect): refund
-                                    # - Client disconnect BEFORE executing started: refund
-                                    # - Client disconnect MID-RENDER (started_executing=True): do NOT refund
-                                    if receipt is not None and ((not client_disconnected) or (not job_state.started_executing)):
+                                    # R6 refund policy: refund if client disconnected BEFORE executing,
+                                    # do NOT refund if disconnected mid-render (after executing began).
+                                    if receipt is not None and (not client_disconnected or not job_state.started_executing):
                                         await _shielded_refund(receipt)
                                         receipt = None
                                     raise
                                 except ComfyExecutionError as e:
+                                    # R6 refund policy: upstream error or timeout ALWAYS refunds image credit.
                                     if receipt is not None:
                                         await _shielded_refund(receipt)
                                         receipt = None
-                                    logger.error("comfy_execution_error rid=%s detail=%s", rid, e)
+                                    logger.error("comfy_execution_error", extra={"err": str(e)})
                                     await q.put(("error", make_sse_error("UPSTREAM_IMAGE_ERROR", rid)))
                                 except Exception as e:
                                     if receipt is not None:
                                         await _shielded_refund(receipt)
                                         receipt = None
-                                    logger.exception("comfy_unexpected_error rid=%s err=%s", rid, e)
+                                    logger.exception("comfy_unexpected_error", extra={"err": str(e)})
                                     await q.put(("error", make_sse_error("UPSTREAM_IMAGE_ERROR", rid)))
                         except QueueFullError as e:
                             await q.put(
@@ -627,6 +904,7 @@ async def chat(body: ChatRequest, request: Request):
                                 )
                             )
                         finally:
+                            queue_depth.set(image_queue.running_count + image_queue.queued_count)
                             await q.put(None)
 
                     task = asyncio.create_task(run())
@@ -649,7 +927,7 @@ async def chat(body: ChatRequest, request: Request):
                             if ev_name == "__heartbeat__":
                                 yield ": heartbeat\n\n"
                             else:
-                                yield sse(ev_name, ev_data)
+                                yield emit(ev_name, ev_data)
                     finally:
                         watcher.cancel()
                         if not task.done():
@@ -663,12 +941,20 @@ async def chat(body: ChatRequest, request: Request):
                             await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=6.0)
                         except Exception:
                             pass
+            completed_cleanly = True
         except TimeoutError:
-            logger.warning("chat_request_deadline_exceeded rid=%s deadline_s=%s", rid, settings.request_deadline_s)
-            yield sse("error", make_sse_error("REQUEST_TIMEOUT", rid))
+            logger.warning("chat_request_deadline_exceeded", extra={"deadline_s": settings.request_deadline_s})
+            yield emit("error", make_sse_error("REQUEST_TIMEOUT", rid))
         except Exception as e:
-            logger.exception("chat_stream_internal_error rid=%s err=%s", rid, e)
-            yield sse("error", make_sse_error("INTERNAL_ERROR", rid))
+            logger.exception("chat_stream_internal_error", extra={"err": str(e)})
+            yield emit("error", make_sse_error("INTERNAL_ERROR", rid))
+        finally:
+            if idem_key is not None:
+                if completed_cleanly:
+                    # Include the final done event in the cached replay
+                    await idempotency_store.complete(ident, idem_key, recorded_frames + [sse("done", {})])
+                else:
+                    await idempotency_store.release(ident, idem_key)
         yield sse("done", {})
 
     res = StreamingResponse(

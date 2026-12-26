@@ -140,6 +140,15 @@ class Settings:
     age_verification_provider: str
     crisis_resources_json: str
     log_prompts: bool
+    log_level: str = "INFO"
+    log_retention_days: int = 30
+    metrics_token: str = ""
+    admin_token: str = ""
+    admin_allowed_cidrs: tuple[str, ...] = ("127.0.0.1/32", "::1/128")
+    admin_rpm: int = 30
+    idempotency_ttl_s: int = 300
+    cb_failure_threshold: int = 3
+    cb_recovery_timeout_s: float = 30.0
 
     def redacted_summary(self) -> dict[str, Any]:
         return {
@@ -185,6 +194,15 @@ class Settings:
             "moderation_stage2": "enabled" if self.moderation_model else "disabled",
             "age_verification_provider": self.age_verification_provider,
             "log_prompts": self.log_prompts,
+            "log_level": self.log_level,
+            "log_retention_days": self.log_retention_days,
+            "metrics_token": _redact_secret(self.metrics_token),
+            "admin_token": _redact_secret(self.admin_token),
+            "admin_allowed_cidrs": list(self.admin_allowed_cidrs),
+            "admin_rpm": self.admin_rpm,
+            "idempotency_ttl_s": self.idempotency_ttl_s,
+            "cb_failure_threshold": self.cb_failure_threshold,
+            "cb_recovery_timeout_s": self.cb_recovery_timeout_s,
         }
 
 
@@ -215,6 +233,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     comfy_http_url = (src.get("COMFY_HTTP_URL") or "http://127.0.0.1:8188").strip().rstrip("/")
     comfy_auth_token = (src.get("COMFY_AUTH_TOKEN") or "").strip()
     trusted_proxy_cidrs = _parse_cidrs(src.get("TRUSTED_PROXY_CIDRS"))
+    raw_admin_cidrs = src.get("ADMIN_ALLOWED_CIDRS")
+    admin_allowed_cidrs = _parse_cidrs(raw_admin_cidrs) if (raw_admin_cidrs and raw_admin_cidrs.strip()) else ("127.0.0.1/32", "::1/128")
     web_concurrency = _parse_int(src.get("WEB_CONCURRENCY"), 1, "WEB_CONCURRENCY")
     pow_difficulty = _parse_int(src.get("POW_DIFFICULTY"), 0, "POW_DIFFICULTY")
     max_image_bytes = _parse_int(src.get("MAX_IMAGE_BYTES"), 12 * 1024 * 1024, "MAX_IMAGE_BYTES")
@@ -315,6 +335,15 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         age_verification_provider=(src.get("AGE_VERIFICATION_PROVIDER") or "none").strip().lower(),
         crisis_resources_json=(src.get("CRISIS_RESOURCES_JSON") or "").strip(),
         log_prompts=_parse_bool(src.get("LOG_PROMPTS"), default=False),
+        log_level=(src.get("LOG_LEVEL") or "INFO").strip().upper(),
+        log_retention_days=max(1, _parse_int(src.get("LOG_RETENTION_DAYS"), 30, "LOG_RETENTION_DAYS")),
+        metrics_token=(src.get("METRICS_TOKEN") or "").strip(),
+        admin_token=(src.get("ADMIN_TOKEN") or "").strip(),
+        admin_allowed_cidrs=admin_allowed_cidrs,
+        admin_rpm=max(1, _parse_int(src.get("ADMIN_RPM"), 30, "ADMIN_RPM")),
+        idempotency_ttl_s=max(1, _parse_int(src.get("IDEMPOTENCY_TTL_S"), 300, "IDEMPOTENCY_TTL_S")),
+        cb_failure_threshold=max(1, _parse_int(src.get("CB_FAILURE_THRESHOLD"), 3, "CB_FAILURE_THRESHOLD")),
+        cb_recovery_timeout_s=max(0.1, _parse_float(src.get("CB_RECOVERY_TIMEOUT_S"), 30.0, "CB_RECOVERY_TIMEOUT_S")),
     )
 
 
