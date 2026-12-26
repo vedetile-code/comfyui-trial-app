@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 
 EnvMode = Literal["development", "production"]
 RedisFailureMode = Literal["FAIL_CLOSED", "FAIL_OPEN"]
+ImageDeliveryMode = Literal["inline", "url"]
 
 _DEFAULT_DEV_ORIGINS = ("http://localhost:3000",)
 _DEFAULT_TRUSTED_PROXY_CIDRS = ("172.16.0.0/12", "127.0.0.1/32", "::1/128")
@@ -130,6 +131,10 @@ class Settings:
     max_concurrent_images: int
     max_image_queue_size: int
     sse_heartbeat_s: float
+    max_image_bytes: int
+    image_delivery: ImageDeliveryMode
+    image_url_ttl_s: int
+    image_store_max_bytes: int
     frontend_origins: tuple[str, ...]
     moderation_model: str
     age_verification_provider: str
@@ -172,6 +177,10 @@ class Settings:
             "max_concurrent_images": self.max_concurrent_images,
             "max_image_queue_size": self.max_image_queue_size,
             "sse_heartbeat_s": self.sse_heartbeat_s,
+            "max_image_bytes": self.max_image_bytes,
+            "image_delivery": self.image_delivery,
+            "image_url_ttl_s": self.image_url_ttl_s,
+            "image_store_max_bytes": self.image_store_max_bytes,
             "frontend_origins": list(self.frontend_origins),
             "moderation_stage2": "enabled" if self.moderation_model else "disabled",
             "age_verification_provider": self.age_verification_provider,
@@ -208,6 +217,24 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     trusted_proxy_cidrs = _parse_cidrs(src.get("TRUSTED_PROXY_CIDRS"))
     web_concurrency = _parse_int(src.get("WEB_CONCURRENCY"), 1, "WEB_CONCURRENCY")
     pow_difficulty = _parse_int(src.get("POW_DIFFICULTY"), 0, "POW_DIFFICULTY")
+    max_image_bytes = _parse_int(src.get("MAX_IMAGE_BYTES"), 12 * 1024 * 1024, "MAX_IMAGE_BYTES")
+    if max_image_bytes < 1024:
+        raise ValueError("MAX_IMAGE_BYTES must be at least 1024")
+    default_delivery = "url" if env_mode == "production" else "inline"
+    raw_delivery = (src.get("IMAGE_DELIVERY") or default_delivery).strip().lower()
+    if raw_delivery not in ("inline", "url"):
+        raise ValueError(f"IMAGE_DELIVERY must be 'inline' or 'url', got {raw_delivery!r}")
+    image_delivery: ImageDeliveryMode = raw_delivery  # type: ignore[assignment]
+    image_url_ttl_s = _parse_int(src.get("IMAGE_URL_TTL_S"), 300, "IMAGE_URL_TTL_S")
+    if image_url_ttl_s < 1:
+        raise ValueError("IMAGE_URL_TTL_S must be at least 1")
+    image_store_max_bytes = _parse_int(
+        src.get("IMAGE_STORE_MAX_BYTES"),
+        128 * 1024 * 1024,
+        "IMAGE_STORE_MAX_BYTES",
+    )
+    if image_store_max_bytes < max_image_bytes:
+        raise ValueError("IMAGE_STORE_MAX_BYTES must be >= MAX_IMAGE_BYTES")
     if not (0 <= pow_difficulty <= 28):
         raise ValueError("POW_DIFFICULTY must be between 0 and 28")
 
@@ -279,6 +306,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         max_concurrent_images=_parse_int(src.get("MAX_CONCURRENT_IMAGES"), 2, "MAX_CONCURRENT_IMAGES"),
         max_image_queue_size=_parse_int(src.get("MAX_IMAGE_QUEUE_SIZE"), 20, "MAX_IMAGE_QUEUE_SIZE"),
         sse_heartbeat_s=_parse_float(src.get("SSE_HEARTBEAT_S"), 15.0, "SSE_HEARTBEAT_S"),
+        max_image_bytes=max_image_bytes,
+        image_delivery=image_delivery,
+        image_url_ttl_s=image_url_ttl_s,
+        image_store_max_bytes=image_store_max_bytes,
         frontend_origins=origins,
         moderation_model=(src.get("MODERATION_MODEL") or "").strip(),
         age_verification_provider=(src.get("AGE_VERIFICATION_PROVIDER") or "none").strip().lower(),

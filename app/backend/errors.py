@@ -34,6 +34,8 @@ ERROR_MESSAGES: dict[str, str] = {
     "AGE_REQUIRED": "Age confirmation is required before using Unfiltered (18+) mode.",
     "MODEL_NOT_FOUND": "The configured language model is currently unavailable.",
     "CONFIG_ERROR": "The service is temporarily misconfigured.",
+    "FORBIDDEN": "Access denied or link expired.",
+    "NOT_FOUND": "The requested resource was not found or has expired.",
 }
 
 _UPSTREAM_CODE_MAP: dict[str, str] = {

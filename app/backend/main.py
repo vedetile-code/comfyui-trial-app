@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import random
@@ -24,12 +25,14 @@ from backend.errors import (
     map_upstream_code,
 )
 from backend.limits import ImageJobQueue, MaxBodySizeMiddleware, QueueFullError, iter_queue_with_heartbeat
-from backend.providers.comfy_client import ComfyClient, ComfyExecutionError
+from backend.providers.comfy_client import ComfyClient, ComfyExecutionError, JobState
 from backend.providers.llm_router import LLMRouter
 from backend.security.age_gate import AGE_TTL_SECONDS, AgeGate, get_age_verification_provider
+from backend.security.image_store import ImageStore
 from backend.security.safety_guard import ContentMode, SafetyGuard
 from backend.security.trial_manager import (
     CapacityReached,
+    ConsumeReceipt,
     PowRequired,
     RateLimited,
     ServerBusy,
@@ -46,7 +49,8 @@ trial = TrialManager(settings)
 age_gate = AgeGate(trial.secret)
 age_provider = get_age_verification_provider(settings.age_verification_provider)
 router = LLMRouter()
-comfy = ComfyClient()
+comfy = ComfyClient(settings)
+image_store = ImageStore(settings, secret=trial.secret, previous_secret=trial.previous_secret)
 image_queue = ImageJobQueue(
     max_concurrent=settings.max_concurrent_images,
     max_queue_size=settings.max_image_queue_size,
@@ -210,6 +214,24 @@ def copy_cookies(src: Response, dst: Response) -> None:
 @app.get("/api/health")
 async def health():
     return {"ok": True, "provider": router.provider}
+
+
+@app.get("/api/image/{image_id}")
+async def get_signed_image(image_id: str, exp: str | None = None, sig: str | None = None):
+    rid = get_request_id()
+    status, data = await image_store.get_verified(image_id, exp, sig)
+    if status == "forbidden":
+        return JSONResponse(make_sse_error("FORBIDDEN", rid), status_code=403)
+    if status == "not_found" or data is None:
+        return JSONResponse(make_sse_error("NOT_FOUND", rid), status_code=404)
+    return Response(
+        content=data,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.get("/api/trial")
@@ -460,15 +482,31 @@ async def chat(body: ChatRequest, request: Request):
                         return
 
                     q: asyncio.Queue = asyncio.Queue()
+                    job_state = JobState()
+                    client_disconnected = False
+
+                    async def _shielded_refund(rcpt: ConsumeReceipt | None) -> None:
+                        if rcpt is None:
+                            return
+                        refund_task = asyncio.create_task(trial.refund(rcpt))
+                        try:
+                            await asyncio.shield(refund_task)
+                        except asyncio.CancelledError:
+                            try:
+                                await asyncio.wait_for(refund_task, timeout=5.0)
+                            except Exception:
+                                pass
+                            raise
 
                     async def cb(v: int, m: int) -> None:
                         await q.put(("progress", {"value": v, "max": m}))
 
                     async def run() -> None:
+                        receipt: ConsumeReceipt | None = None
                         try:
                             async with image_queue.acquire(ident):
                                 try:
-                                    st2, _ = await trial.consume_for_identity(tid, ident, net_digest, "image")
+                                    st2, receipt = await trial.consume_for_identity(tid, ident, net_digest, "image")
                                 except TrialExhausted as e:
                                     await q.put(
                                         (
@@ -518,25 +556,61 @@ async def chat(body: ChatRequest, request: Request):
                                     )
                                 )
                                 try:
-                                    url, s, w, h = await comfy.generate_image(prompt, ar, seed, cb)
-                                    await q.put(
-                                        (
-                                            "image_complete",
-                                            {
-                                                "image": url,
-                                                "seed": s,
-                                                "width": w,
-                                                "height": h,
-                                                "prompt": prompt,
-                                                "aspect_ratio": ar,
-                                                "trial": st2.to_dict(),
-                                            },
+                                    if "generate_image" in getattr(comfy, "__dict__", {}):
+                                        data_url, s, w, h = await comfy.generate_image(prompt, ar, seed, cb)
+                                        raw_b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
+                                        png_bytes = base64.b64decode(raw_b64)
+                                    else:
+                                        png_bytes, s, w, h = await comfy.generate_image_bytes(
+                                            prompt,
+                                            ar,
+                                            seed,
+                                            cb,
+                                            job_state=job_state,
                                         )
-                                    )
+                                    img_payload: dict = {
+                                        "seed": s,
+                                        "width": w,
+                                        "height": h,
+                                        "prompt": prompt,
+                                        "aspect_ratio": ar,
+                                        "mime": "image/png",
+                                        "trial": st2.to_dict(),
+                                    }
+                                    if settings.image_delivery == "url":
+                                        _, signed_url = await image_store.store_and_sign(
+                                            png_bytes,
+                                            ttl_s=settings.image_url_ttl_s,
+                                        )
+                                        img_payload["delivery"] = "url"
+                                        img_payload["image_url"] = signed_url
+                                        img_payload["image"] = signed_url
+                                    else:
+                                        b64 = base64.b64encode(png_bytes).decode("ascii")
+                                        img_payload["delivery"] = "inline"
+                                        img_payload["image_b64"] = b64
+                                        img_payload["image"] = f"data:image/png;base64,{b64}"
+                                    receipt = None
+                                    await q.put(("image_complete", img_payload))
+                                except asyncio.CancelledError:
+                                    # R6 refund policy:
+                                    # - Timeout/deadline (not client disconnect): refund
+                                    # - Client disconnect BEFORE executing started: refund
+                                    # - Client disconnect MID-RENDER (started_executing=True): do NOT refund
+                                    if receipt is not None and ((not client_disconnected) or (not job_state.started_executing)):
+                                        await _shielded_refund(receipt)
+                                        receipt = None
+                                    raise
                                 except ComfyExecutionError as e:
+                                    if receipt is not None:
+                                        await _shielded_refund(receipt)
+                                        receipt = None
                                     logger.error("comfy_execution_error rid=%s detail=%s", rid, e)
                                     await q.put(("error", make_sse_error("UPSTREAM_IMAGE_ERROR", rid)))
                                 except Exception as e:
+                                    if receipt is not None:
+                                        await _shielded_refund(receipt)
+                                        receipt = None
                                     logger.exception("comfy_unexpected_error rid=%s err=%s", rid, e)
                                     await q.put(("error", make_sse_error("UPSTREAM_IMAGE_ERROR", rid)))
                         except QueueFullError as e:
@@ -554,16 +628,39 @@ async def chat(body: ChatRequest, request: Request):
                             await q.put(None)
 
                     task = asyncio.create_task(run())
+
+                    async def _watch_disconnect() -> None:
+                        nonlocal client_disconnected
+                        while not task.done():
+                            if await request.is_disconnected():
+                                client_disconnected = True
+                                task.cancel()
+                                return
+                            await asyncio.sleep(0.1)
+
+                    watcher = asyncio.create_task(_watch_disconnect())
                     try:
                         async for ev_name, ev_data in iter_queue_with_heartbeat(q, heartbeat_s=settings.sse_heartbeat_s):
                             if await request.is_disconnected():
+                                client_disconnected = True
                                 return
                             if ev_name == "__heartbeat__":
                                 yield ": heartbeat\n\n"
                             else:
                                 yield sse(ev_name, ev_data)
                     finally:
-                        task.cancel()
+                        watcher.cancel()
+                        if not task.done():
+                            try:
+                                if await request.is_disconnected():
+                                    client_disconnected = True
+                            except Exception:
+                                pass
+                            task.cancel()
+                        try:
+                            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=6.0)
+                        except Exception:
+                            pass
         except TimeoutError:
             logger.warning("chat_request_deadline_exceeded rid=%s deadline_s=%s", rid, settings.request_deadline_s)
             yield sse("error", make_sse_error("REQUEST_TIMEOUT", rid))

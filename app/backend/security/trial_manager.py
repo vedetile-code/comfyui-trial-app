@@ -518,6 +518,10 @@ class TrialManager:
     def secret(self) -> bytes:
         return self._secret
 
+    @property
+    def previous_secret(self) -> bytes | None:
+        return self._previous_secret
+
     def _sign_with(self, key: bytes, payload: bytes) -> str:
         return _b64e(hmac.new(key, payload, hashlib.sha256).digest())
 
