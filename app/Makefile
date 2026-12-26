@@ -10,11 +10,13 @@ dev:
 	( uvicorn backend.main:app --reload --port 8000 & cd frontend && npm run dev )
 
 verify:
-	$(PYTHON) -B -m py_compile backend/main.py backend/config.py backend/errors.py backend/limits.py backend/providers/*.py backend/security/*.py scripts/colab_comfy_server.py scripts/check_comfy_endpoints.py
+	$(PYTHON) -B -m py_compile backend/main.py backend/config.py backend/errors.py backend/limits.py backend/observability.py backend/providers/*.py backend/security/*.py scripts/colab_comfy_server.py scripts/check_comfy_endpoints.py
 	$(PYTHON) -B -c "import json; d=json.load(open('backend/workflows/z_image_turbo_api.json')); assert d['7']['class_type']=='ConditioningZeroOut' and d['10']['class_type']=='SaveImageWebsocket' and d['8']['inputs']['cfg']==1; print('workflow OK')"
 
 test:
 	$(PYTEST) -v tests/ --cov=backend.security --cov=backend.config --cov=backend.errors --cov=backend.limits --cov-report=term-missing
+	cd frontend && npm test
+	cd lovable-frontend && npm test
 
 lint:
 	@command -v ruff >/dev/null 2>&1 && ruff check backend scripts tests || (echo "ruff not installed; falling back to py_compile" && $(MAKE) verify)

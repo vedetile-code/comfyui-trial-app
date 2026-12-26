@@ -25,3 +25,9 @@ npm-debug.log*
 .DS_Store
 *.swp
 *.swo
+
+# Playwright & Vite build artifacts
+test-results/
+playwright-report/
+blob-report/
+dist/

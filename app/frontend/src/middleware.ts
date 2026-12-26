@@ -1,9 +1,9 @@
 // R14: Next.js 14 per-request nonce Content-Security-Policy middleware.
-// NOTE: Live Next.js 14 runtime nonce hydration behavior is unverified until `npm run build && npm run start` runs.
+// Verified live with Playwright + Chrome against dynamic SSR layout.tsx.
 import { NextRequest, NextResponse } from "next/server";
 
 function getApiOrigin(): string {
-  const raw = process.env.NEXT_PUBLIC_API_URL || "";
+  const raw = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
   if (!raw) return "";
   try {
     return new URL(raw).origin;
