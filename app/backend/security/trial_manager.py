@@ -122,6 +122,16 @@ class TrialManager:
         redis_url = os.getenv("REDIS_URL", "").strip()
         self.backend = RedisBackend(redis_url) if redis_url else MemoryBackend()
 
+    @property
+    def secret(self) -> bytes:
+        return self._secret
+
+    def read_tid(self, request: Request) -> Optional[str]:
+        return self._read(request)
+
+    def ensure_tid(self, request: Request, response: Response) -> str:
+        return self._read(request) or self._issue(response)
+
     def _sign(self, payload: bytes) -> str:
         return _b64e(hmac.new(self._secret, payload, hashlib.sha256).digest())
 

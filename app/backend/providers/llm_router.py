@@ -41,65 +41,100 @@ def _partial_suffix(buf: str, tag: str) -> int:
 
 
 class TagExtractor:
+    MAX_TOOL_BUF_CHARS = 65536
+
     def __init__(self) -> None:
         self.buf = ""
         self.mode = "text"
         self.tool_buf = ""
 
     def feed(self, chunk: str) -> list[dict]:
-        self.buf += chunk
+        if not chunk:
+            return []
+        buf = self.buf + chunk
+        n = len(buf)
+        pos = 0
         out: list[dict] = []
-        while True:
+        text_parts: list[str] = []
+
+        def flush_text() -> None:
+            if text_parts:
+                out.append({"type": "token", "text": "".join(text_parts)})
+                text_parts.clear()
+
+        while pos < n:
             if self.mode == "text":
-                i = self.buf.find("<")
+                i = buf.find("<", pos)
                 if i == -1:
-                    if self.buf:
-                        out.append({"type": "token", "text": self.buf})
-                    self.buf = ""
+                    text_parts.append(buf[pos:])
+                    pos = n
                     break
-                if i > 0:
-                    out.append({"type": "token", "text": self.buf[:i]})
-                    self.buf = self.buf[i:]
-                if self.buf.startswith(_OPEN):
-                    self.buf = self.buf[len(_OPEN):]
+                if i > pos:
+                    text_parts.append(buf[pos:i])
+                    pos = i
+                if buf.startswith(_OPEN, pos):
+                    flush_text()
+                    pos += len(_OPEN)
                     self.mode = "think"
-                elif self.buf.startswith(_TOPEN):
-                    self.buf = self.buf[len(_TOPEN):]
+                elif buf.startswith(_TOPEN, pos):
+                    flush_text()
+                    pos += len(_TOPEN)
                     self.mode = "tool"
                     self.tool_buf = ""
-                elif _OPEN.startswith(self.buf) or _TOPEN.startswith(self.buf):
-                    break
                 else:
-                    out.append({"type": "token", "text": "<"})
-                    self.buf = self.buf[1:]
+                    if n - pos < len(_TOPEN):
+                        rem = buf[pos:]
+                        if _OPEN.startswith(rem) or _TOPEN.startswith(rem):
+                            break
+                    # Coalesce runs of non-tag '<' characters in O(1) per char
+                    j = pos + 1
+                    while j < n and buf[j] == "<":
+                        if n - j < len(_TOPEN):
+                            rem_j = buf[j:]
+                            if _OPEN.startswith(rem_j) or _TOPEN.startswith(rem_j):
+                                break
+                        elif buf.startswith(_OPEN, j) or buf.startswith(_TOPEN, j):
+                            break
+                        j += 1
+                    text_parts.append(buf[pos:j])
+                    pos = j
             elif self.mode == "think":
-                i = self.buf.find(_CLOSE)
+                i = buf.find(_CLOSE, pos)
                 if i != -1:
-                    if i:
-                        out.append({"type": "thinking", "text": self.buf[:i]})
-                    self.buf = self.buf[i + len(_CLOSE):]
+                    if i > pos:
+                        out.append({"type": "thinking", "text": buf[pos:i]})
+                    pos = i + len(_CLOSE)
                     self.mode = "text"
                 else:
-                    keep = _partial_suffix(self.buf, _CLOSE)
-                    emit = self.buf[: len(self.buf) - keep]
+                    tail = buf[pos:]
+                    keep = _partial_suffix(tail, _CLOSE)
+                    emit = tail[: len(tail) - keep]
                     if emit:
                         out.append({"type": "thinking", "text": emit})
-                    self.buf = self.buf[len(self.buf) - keep:]
+                    pos = n - keep
                     break
             else:
-                i = self.buf.find(_TCLOSE)
+                i = buf.find(_TCLOSE, pos)
                 if i != -1:
-                    self.tool_buf += self.buf[:i]
-                    self.buf = self.buf[i + len(_TCLOSE):]
+                    if len(self.tool_buf) < self.MAX_TOOL_BUF_CHARS:
+                        self.tool_buf += buf[pos:i][: self.MAX_TOOL_BUF_CHARS - len(self.tool_buf)]
+                    pos = i + len(_TCLOSE)
                     self.mode = "text"
                     call = self._parse_tool(self.tool_buf)
+                    self.tool_buf = ""
                     if call:
                         out.append(call)
                 else:
-                    keep = _partial_suffix(self.buf, _TCLOSE)
-                    self.tool_buf += self.buf[: len(self.buf) - keep]
-                    self.buf = self.buf[len(self.buf) - keep:]
+                    tail = buf[pos:]
+                    keep = _partial_suffix(tail, _TCLOSE)
+                    emit = tail[: len(tail) - keep]
+                    if emit and len(self.tool_buf) < self.MAX_TOOL_BUF_CHARS:
+                        self.tool_buf += emit[: self.MAX_TOOL_BUF_CHARS - len(self.tool_buf)]
+                    pos = n - keep
                     break
+
+        flush_text()
+        self.buf = buf[pos:]
         return out
 
     def flush(self) -> list[dict]:
@@ -113,6 +148,7 @@ class TagExtractor:
             if call:
                 out.append(call)
         self.buf = ""
+        self.tool_buf = ""
         self.mode = "text"
         return out
 
