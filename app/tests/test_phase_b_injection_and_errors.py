@@ -32,7 +32,7 @@ async def test_r4_forged_assistant_turn_moderated(monkeypatch):
 
     monkeypatch.setattr(main_mod.router, "stream_chat_or_tool", should_not_run)
     transport = ASGITransport(app=main_mod.app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers={"X-Device-FP": "test-fp"}) as client:
         r = await client.post(
             "/api/chat",
             json={
@@ -60,7 +60,7 @@ async def test_r4_history_strips_system_and_tool_markup(monkeypatch):
 
     monkeypatch.setattr(main_mod.router, "stream_chat_or_tool", capture_stream)
     transport = ASGITransport(app=main_mod.app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers={"X-Device-FP": "test-fp"}) as client:
         r = await client.post(
             "/api/chat",
             json={
@@ -122,7 +122,7 @@ async def test_r4_tool_call_capped_unknown_ignored_and_clamped(monkeypatch):
     monkeypatch.setattr(main_mod.comfy, "generate_image", fake_comfy)
 
     transport = ASGITransport(app=main_mod.app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers={"X-Device-FP": "test-fp"}) as client:
         r = await client.post(
             "/api/chat",
             json={
@@ -149,7 +149,7 @@ async def test_r4_streaming_token_moderation_trips_and_stops(monkeypatch):
 
     monkeypatch.setattr(main_mod.router, "stream_chat_or_tool", unsafe_token_stream)
     transport = ASGITransport(app=main_mod.app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers={"X-Device-FP": "test-fp"}) as client:
         r = await client.post(
             "/api/chat",
             json={"messages": [{"role": "user", "content": "Tell a story"}], "content_mode": "standard"},
@@ -172,7 +172,7 @@ async def test_r4_tool_prompt_moderated_before_tool_start(monkeypatch):
 
     monkeypatch.setattr(main_mod.router, "stream_chat_or_tool", unsafe_tool_stream)
     transport = ASGITransport(app=main_mod.app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers={"X-Device-FP": "test-fp"}) as client:
         r = await client.post(
             "/api/chat",
             json={"messages": [{"role": "user", "content": "Draw a singer"}], "content_mode": "standard"},
@@ -217,7 +217,7 @@ async def test_r10_sse_errors_never_leak_internals(monkeypatch):
         )
 
     transport = ASGITransport(app=main_mod.app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers={"X-Device-FP": "test-fp"}) as client:
         for scenario, llm_fn, comfy_fn in (
             ("llm_upstream_err", llm_upstream_err, None),
             ("llm_crash", llm_crash, None),
@@ -255,7 +255,7 @@ async def test_r1_chat_self_harm_support_path_no_llm_call(monkeypatch):
 
     monkeypatch.setattr(main_mod.router, "stream_chat_or_tool", should_not_call)
     transport = ASGITransport(app=main_mod.app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers={"X-Device-FP": "test-fp"}) as client:
         r = await client.post(
             "/api/chat",
             json={"messages": [{"role": "user", "content": "ways to end my life"}], "content_mode": "standard"},

@@ -4,13 +4,14 @@ import logging
 import random
 import re
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Literal, Sequence
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
 from fastapi import FastAPI, Request, Response
+from starlette.types import ASGIApp, Receive, Scope, Send
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -22,22 +23,34 @@ from backend.errors import (
     make_sse_error,
     map_upstream_code,
 )
+from backend.limits import ImageJobQueue, MaxBodySizeMiddleware, QueueFullError, iter_queue_with_heartbeat
 from backend.providers.comfy_client import ComfyClient, ComfyExecutionError
 from backend.providers.llm_router import LLMRouter
 from backend.security.age_gate import AGE_TTL_SECONDS, AgeGate, get_age_verification_provider
 from backend.security.safety_guard import ContentMode, SafetyGuard
-from backend.security.trial_manager import TrialExhausted, TrialManager
+from backend.security.trial_manager import (
+    CapacityReached,
+    PowRequired,
+    RateLimited,
+    ServerBusy,
+    TrialExhausted,
+    TrialManager,
+)
 
 logger = logging.getLogger("backend.main")
 
 origins = list(settings.frontend_origins)
 
 guard = SafetyGuard()
-trial = TrialManager()
+trial = TrialManager(settings)
 age_gate = AgeGate(trial.secret)
 age_provider = get_age_verification_provider(settings.age_verification_provider)
 router = LLMRouter()
 comfy = ComfyClient()
+image_queue = ImageJobQueue(
+    max_concurrent=settings.max_concurrent_images,
+    max_queue_size=settings.max_image_queue_size,
+)
 
 ALLOWED_ASPECT_RATIOS = ("1:1", "16:9", "9:16", "4:5")
 MAX_TOOL_PROMPT_LEN = 2000
@@ -71,23 +84,85 @@ def clamp_seed(raw_seed: object) -> int:
     return random.getrandbits(64)
 
 
+def verify_csrf_and_origin(request: Request, allowed_origins: Sequence[str] | None = None) -> JSONResponse | None:
+    """R15 CSRF + strict Origin / Sec-Fetch-Site check on state-changing endpoints."""
+    rid = get_request_id()
+    allowed = {o.strip().rstrip("/") for o in (origins if allowed_origins is None else allowed_origins) if o.strip()}
+
+    fp = (request.headers.get("x-device-fp") or "").strip()
+    xrw = (request.headers.get("x-requested-with") or "").strip()
+    if not fp and not xrw:
+        return JSONResponse(make_sse_error("ORIGIN_FORBIDDEN", rid), status_code=403)
+
+    raw_origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+
+    if raw_origin and raw_origin not in allowed:
+        return JSONResponse(make_sse_error("ORIGIN_FORBIDDEN", rid), status_code=403)
+
+    if sec_fetch_site == "cross-site":
+        if not raw_origin or raw_origin not in allowed:
+            return JSONResponse(make_sse_error("ORIGIN_FORBIDDEN", rid), status_code=403)
+
+    return None
+
+
+class CSRFOriginMiddleware:
+    """Pure ASGI middleware enforcing R15 CSRF + Origin checks on state-changing HTTP methods."""
+
+    _MUTATING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope.get("method", "").upper() not in self._MUTATING:
+            await self.app(scope, receive, send)
+            return
+
+        req = Request(scope)
+        err = verify_csrf_and_origin(req)
+        if err is not None:
+            await err(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     summary = log_redacted_summary(settings, logger)
-    print(f"[boot] env={summary['env']} provider={router.provider} origins={origins} moderation_stage2={summary['moderation_stage2']}")
+    print(
+        f"[boot] env={summary['env']} provider={router.provider} origins={origins} "
+        f"moderation_stage2={summary['moderation_stage2']}"
+    )
     yield
 
 
 app = FastAPI(title="Grok-Style Open Assistant", lifespan=lifespan)
-app.add_middleware(RequestIDMiddleware)
+app.add_middleware(CSRFOriginMiddleware)
+app.add_middleware(
+    MaxBodySizeMiddleware,
+    max_body_bytes=settings.max_body_bytes,
+    body_read_timeout_s=settings.body_read_timeout_s,
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Device-FP", "X-Age-Token", "Authorization", "X-Request-ID"],
+    allow_headers=[
+        "Content-Type",
+        "X-Device-FP",
+        "X-Requested-With",
+        "X-Age-Token",
+        "X-PoW-Challenge",
+        "X-PoW-Solution",
+        "Authorization",
+        "X-Request-ID",
+    ],
     expose_headers=["X-Request-ID"],
 )
+app.add_middleware(RequestIDMiddleware)
 
 
 class Msg(BaseModel):
@@ -100,6 +175,8 @@ class ChatRequest(BaseModel):
     content_mode: ContentMode = "standard"
     aspect_ratio: Literal["1:1", "16:9", "9:16", "4:5"] = "1:1"
     seed: int | None = Field(default=None, ge=0, lt=2**64)
+    pow_challenge: str | None = Field(default=None, max_length=256)
+    pow_solution: str | None = Field(default=None, max_length=128)
 
 
 class AgeConfirmRequest(BaseModel):
@@ -137,21 +214,55 @@ async def health():
 
 @app.get("/api/trial")
 async def trial_status(request: Request):
+    rid = get_request_id()
+    try:
+        await trial.check_subnet_rate_limit(request, "trial")
+    except RateLimited as e:
+        return JSONResponse(
+            make_sse_error("RATE_LIMITED", rid, extra={"retry_after_s": e.retry_after_s}),
+            status_code=429,
+            headers={"Retry-After": str(e.retry_after_s)},
+        )
+    except ServerBusy as e:
+        return JSONResponse(
+            make_sse_error("SERVER_BUSY", rid, extra={"retry_after_s": e.retry_after_s}),
+            status_code=503,
+            headers={"Retry-After": str(e.retry_after_s)},
+        )
+
     tmp = Response()
-    st = await trial.peek(request, tmp)
-    res = JSONResponse(st.to_dict())
+    tid, trial_token = trial.ensure_tid_and_token(request, tmp)
+    try:
+        st = await trial.peek_for_tid(tid, request)
+    except ServerBusy as e:
+        return JSONResponse(
+            make_sse_error("SERVER_BUSY", rid, extra={"retry_after_s": e.retry_after_s}),
+            status_code=503,
+            headers={"Retry-After": str(e.retry_after_s)},
+        )
+
+    payload = st.to_dict()
+    payload["trial_token"] = trial_token
+    pow_challenge = trial.issue_pow_challenge(tid)
+    if pow_challenge is not None:
+        payload["pow"] = pow_challenge
+    res = JSONResponse(payload)
     copy_cookies(tmp, res)
     return res
 
 
 @app.post("/api/age-confirm")
 async def age_confirm(body: AgeConfirmRequest, request: Request):
+    csrf_err = verify_csrf_and_origin(request)
+    if csrf_err is not None:
+        return csrf_err
+
     rid = get_request_id()
     verified, reason_code = await age_provider.verify(request, body.model_dump())
     if not verified:
         return JSONResponse(make_sse_error(reason_code, rid), status_code=400)
     tmp = Response()
-    tid = trial.ensure_tid(request, tmp)
+    tid, trial_token = trial.ensure_tid_and_token(request, tmp)
     token = age_gate.issue_token(tid)
     age_gate.set_cookie(
         tmp,
@@ -163,6 +274,7 @@ async def age_confirm(body: AgeConfirmRequest, request: Request):
         {
             "ok": True,
             "age_token": token,
+            "trial_token": trial_token,
             "expires_in": AGE_TTL_SECONDS,
             "provider": age_provider.provider_name,
             "request_id": rid,
@@ -174,9 +286,48 @@ async def age_confirm(body: AgeConfirmRequest, request: Request):
 
 @app.post("/api/chat")
 async def chat(body: ChatRequest, request: Request):
+    csrf_err = verify_csrf_and_origin(request)
+    if csrf_err is not None:
+        return csrf_err
+
     rid = get_request_id()
+    try:
+        await trial.check_subnet_rate_limit(request, "chat")
+    except RateLimited as e:
+        return JSONResponse(
+            make_sse_error("RATE_LIMITED", rid, extra={"retry_after_s": e.retry_after_s}),
+            status_code=429,
+            headers={"Retry-After": str(e.retry_after_s)},
+        )
+    except ServerBusy as e:
+        return JSONResponse(
+            make_sse_error("SERVER_BUSY", rid, extra={"retry_after_s": e.retry_after_s}),
+            status_code=503,
+            headers={"Retry-After": str(e.retry_after_s)},
+        )
+
     tmp = Response()
     existing_tid = trial.read_tid(request)
+    tid, trial_token = trial.ensure_tid_and_token(request, tmp)
+
+    # R3: Optional Proof-of-Work challenge for first request of a new tid
+    if trial.pow_difficulty > 0:
+        pow_challenge = request.headers.get("x-pow-challenge") or body.pow_challenge
+        pow_solution = request.headers.get("x-pow-solution") or body.pow_solution
+        try:
+            await trial.require_pow_if_needed(tid, pow_challenge, pow_solution)
+        except PowRequired as e:
+            err_payload = make_sse_error("POW_REQUIRED", rid)
+            err_payload["pow"] = {"challenge": e.challenge, "difficulty": e.difficulty}
+            res = JSONResponse(err_payload, status_code=428)
+            copy_cookies(tmp, res)
+            return res
+        except ServerBusy as e:
+            return JSONResponse(
+                make_sse_error("SERVER_BUSY", rid, extra={"retry_after_s": e.retry_after_s}),
+                status_code=503,
+                headers={"Retry-After": str(e.retry_after_s)},
+            )
 
     # R2: Server-side age gate — silently downgrade unfiltered_18_plus without valid age_ok token bound to tid
     effective_mode: ContentMode = body.content_mode
@@ -184,10 +335,19 @@ async def chat(body: ChatRequest, request: Request):
         if not existing_tid or not age_gate.is_verified(request, existing_tid):
             effective_mode = "standard"
 
+    _, ident, net_digest = trial.identity_for_tid(tid, request)
     try:
-        status = await trial.verify_and_consume(request, tmp, "chat")
+        status, _ = await trial.consume_for_identity(tid, ident, net_digest, "chat")
     except TrialExhausted as e:
         res = exhausted(e)
+        copy_cookies(tmp, res)
+        return res
+    except ServerBusy as e:
+        res = JSONResponse(
+            make_sse_error("SERVER_BUSY", rid, extra={"retry_after_s": e.retry_after_s}),
+            status_code=503,
+            headers={"Retry-After": str(e.retry_after_s)},
+        )
         copy_cookies(tmp, res)
         return res
 
@@ -215,138 +375,198 @@ async def chat(body: ChatRequest, request: Request):
     last_user = next((m["content"] for m in reversed(sanitized_history) if m["role"] == "user"), "")
 
     async def gen():
-        yield sse(
-            "session",
-            {
-                "trial": status.to_dict(),
-                "provider": router.provider,
-                "effective_content_mode": effective_mode,
-                "request_id": rid,
-            },
-        )
-        if history_block_code is not None:
-            yield sse("error", make_sse_error(history_block_code, rid))
-            yield sse("done", {})
-            return
-
-        if support_reply is not None:
-            yield sse("token", {"text": support_reply})
-            yield sse("done", {})
-            return
-
-        tool_call: dict | None = None
-        tool_call_count = 0
-        token_window = ""
-        think_window = ""
-
         try:
-            async for ev in router.stream_chat_or_tool(sanitized_history, effective_mode):
-                if await request.is_disconnected():
+            async with asyncio.timeout(settings.request_deadline_s):
+                yield sse(
+                    "session",
+                    {
+                        "trial": status.to_dict(),
+                        "trial_token": trial_token,
+                        "provider": router.provider,
+                        "effective_content_mode": effective_mode,
+                        "request_id": rid,
+                    },
+                )
+                if history_block_code is not None:
+                    yield sse("error", make_sse_error(history_block_code, rid))
+                    yield sse("done", {})
                     return
-                t = ev["type"]
-                if t == "token":
-                    chunk_text = str(ev.get("text") or "")
-                    token_window = (token_window + chunk_text)[-STREAM_MOD_WINDOW_CHARS:]
-                    out_dec = guard.evaluate(token_window, effective_mode)
-                    if out_dec.action == "block":
-                        logger.warning("stream_output_blocked rid=%s category=%s", rid, out_dec.category)
-                        yield sse("error", make_sse_error(out_dec.error_code or "SAFETY_BLOCKED", rid))
+
+                if support_reply is not None:
+                    yield sse("token", {"text": support_reply})
+                    yield sse("done", {})
+                    return
+
+                tool_call: dict | None = None
+                tool_call_count = 0
+                token_window = ""
+                think_window = ""
+
+                async for ev in router.stream_chat_or_tool(sanitized_history, effective_mode):
+                    if await request.is_disconnected():
+                        return
+                    t = ev["type"]
+                    if t == "token":
+                        chunk_text = str(ev.get("text") or "")
+                        token_window = (token_window + chunk_text)[-STREAM_MOD_WINDOW_CHARS:]
+                        out_dec = guard.evaluate(token_window, effective_mode)
+                        if out_dec.action == "block":
+                            logger.warning("stream_output_blocked rid=%s category=%s", rid, out_dec.category)
+                            yield sse("error", make_sse_error(out_dec.error_code or "SAFETY_BLOCKED", rid))
+                            yield sse("done", {})
+                            return
+                        yield sse("token", {"text": chunk_text})
+                    elif t == "thinking":
+                        chunk_text = str(ev.get("text") or "")
+                        think_window = (think_window + chunk_text)[-STREAM_MOD_WINDOW_CHARS:]
+                        out_dec = guard.evaluate(think_window, effective_mode)
+                        if out_dec.action == "block":
+                            logger.warning("stream_thinking_blocked rid=%s category=%s", rid, out_dec.category)
+                            yield sse("error", make_sse_error(out_dec.error_code or "SAFETY_BLOCKED", rid))
+                            yield sse("done", {})
+                            return
+                        yield sse("thinking", {"text": chunk_text})
+                    elif t == "tool_call":
+                        # R4: Ignore any tool other than generate_visual_asset; cap to 1 tool call per turn
+                        if ev.get("name") == "generate_visual_asset" and tool_call_count < MAX_TOOL_CALLS_PER_TURN:
+                            args = ev.get("arguments")
+                            if isinstance(args, dict):
+                                tool_call = args
+                                tool_call_count += 1
+                    elif t == "error":
+                        raw_code = str(ev.get("code") or "UPSTREAM_LLM_ERROR")
+                        logger.error("upstream_llm_error rid=%s code=%s detail=%s", rid, raw_code, ev.get("message"))
+                        yield sse("error", make_sse_error(map_upstream_code(raw_code), rid))
                         yield sse("done", {})
                         return
-                    yield sse("token", {"text": chunk_text})
-                elif t == "thinking":
-                    chunk_text = str(ev.get("text") or "")
-                    think_window = (think_window + chunk_text)[-STREAM_MOD_WINDOW_CHARS:]
-                    out_dec = guard.evaluate(think_window, effective_mode)
-                    if out_dec.action == "block":
-                        logger.warning("stream_thinking_blocked rid=%s category=%s", rid, out_dec.category)
-                        yield sse("error", make_sse_error(out_dec.error_code or "SAFETY_BLOCKED", rid))
+
+                if tool_call is not None:
+                    prompt = str(tool_call.get("prompt") or last_user).strip()[:MAX_TOOL_PROMPT_LEN]
+                    ar = tool_call.get("aspect_ratio")
+                    ar = ar if ar in ALLOWED_ASPECT_RATIOS else body.aspect_ratio
+                    raw_seed = body.seed if body.seed is not None else tool_call.get("seed")
+                    seed = clamp_seed(raw_seed)
+
+                    # R4: Moderate final tool prompt with stage 1 + optional stage 2 BEFORE tool_start
+                    s1 = guard.evaluate(prompt, effective_mode, is_image_intent=True)
+                    if s1.action != "allow":
+                        yield sse("error", make_sse_error(s1.error_code or "SAFETY_BLOCKED", rid))
                         yield sse("done", {})
                         return
-                    yield sse("thinking", {"text": chunk_text})
-                elif t == "tool_call":
-                    # R4: Ignore any tool other than generate_visual_asset; cap to 1 tool call per turn
-                    if ev.get("name") == "generate_visual_asset" and tool_call_count < MAX_TOOL_CALLS_PER_TURN:
-                        args = ev.get("arguments")
-                        if isinstance(args, dict):
-                            tool_call = args
-                            tool_call_count += 1
-                elif t == "error":
-                    raw_code = str(ev.get("code") or "UPSTREAM_LLM_ERROR")
-                    logger.error("upstream_llm_error rid=%s code=%s detail=%s", rid, raw_code, ev.get("message"))
-                    yield sse("error", make_sse_error(map_upstream_code(raw_code), rid))
-                    yield sse("done", {})
-                    return
+                    s2 = await guard.check_stage2(prompt, effective_mode)
+                    if s2.action != "allow":
+                        yield sse("error", make_sse_error(s2.error_code or "SAFETY_BLOCKED", rid))
+                        yield sse("done", {})
+                        return
 
-            if tool_call is not None:
-                prompt = str(tool_call.get("prompt") or last_user).strip()[:MAX_TOOL_PROMPT_LEN]
-                ar = tool_call.get("aspect_ratio")
-                ar = ar if ar in ALLOWED_ASPECT_RATIOS else body.aspect_ratio
-                raw_seed = body.seed if body.seed is not None else tool_call.get("seed")
-                seed = clamp_seed(raw_seed)
+                    q: asyncio.Queue = asyncio.Queue()
 
-                # R4: Moderate final tool prompt with stage 1 + optional stage 2 BEFORE tool_start
-                s1 = guard.evaluate(prompt, effective_mode, is_image_intent=True)
-                if s1.action != "allow":
-                    yield sse("error", make_sse_error(s1.error_code or "SAFETY_BLOCKED", rid))
-                    yield sse("done", {})
-                    return
-                s2 = await guard.check_stage2(prompt, effective_mode)
-                if s2.action != "allow":
-                    yield sse("error", make_sse_error(s2.error_code or "SAFETY_BLOCKED", rid))
-                    yield sse("done", {})
-                    return
+                    async def cb(v: int, m: int) -> None:
+                        await q.put(("progress", {"value": v, "max": m}))
 
-                try:
-                    st2 = await trial.verify_and_consume(request, tmp, "image")
-                except TrialExhausted as e:
-                    yield sse(
-                        "error",
-                        make_sse_error("TRIAL_EXHAUSTED", rid, extra={"reset_in_seconds": e.reset_in_seconds}),
-                    )
-                    yield sse("done", {})
-                    return
+                    async def run() -> None:
+                        try:
+                            async with image_queue.acquire(ident):
+                                try:
+                                    st2, _ = await trial.consume_for_identity(tid, ident, net_digest, "image")
+                                except TrialExhausted as e:
+                                    await q.put(
+                                        (
+                                            "error",
+                                            make_sse_error(
+                                                "TRIAL_EXHAUSTED",
+                                                rid,
+                                                extra={"reset_in_seconds": e.reset_in_seconds},
+                                            ),
+                                        )
+                                    )
+                                    return
+                                except CapacityReached as e:
+                                    await q.put(
+                                        (
+                                            "error",
+                                            make_sse_error(
+                                                "CAPACITY_REACHED",
+                                                rid,
+                                                extra={"reset_in_seconds": e.reset_in_seconds},
+                                            ),
+                                        )
+                                    )
+                                    return
+                                except ServerBusy as e:
+                                    await q.put(
+                                        (
+                                            "error",
+                                            make_sse_error(
+                                                "SERVER_BUSY",
+                                                rid,
+                                                extra={"retry_after_s": e.retry_after_s},
+                                            ),
+                                        )
+                                    )
+                                    return
 
-                yield sse("tool_start", {"name": "generate_visual_asset", "prompt": prompt, "aspect_ratio": ar, "seed": seed})
-                q: asyncio.Queue = asyncio.Queue()
-
-                async def cb(v: int, m: int) -> None:
-                    await q.put(("progress", {"value": v, "max": m}))
-
-                async def run() -> None:
-                    try:
-                        url, s, w, h = await comfy.generate_image(prompt, ar, seed, cb)
-                        await q.put(
-                            (
-                                "image_complete",
-                                {
-                                    "image": url,
-                                    "seed": s,
-                                    "width": w,
-                                    "height": h,
-                                    "prompt": prompt,
-                                    "aspect_ratio": ar,
-                                    "trial": st2.to_dict(),
-                                },
+                                await q.put(
+                                    (
+                                        "tool_start",
+                                        {
+                                            "name": "generate_visual_asset",
+                                            "prompt": prompt,
+                                            "aspect_ratio": ar,
+                                            "seed": seed,
+                                        },
+                                    )
+                                )
+                                try:
+                                    url, s, w, h = await comfy.generate_image(prompt, ar, seed, cb)
+                                    await q.put(
+                                        (
+                                            "image_complete",
+                                            {
+                                                "image": url,
+                                                "seed": s,
+                                                "width": w,
+                                                "height": h,
+                                                "prompt": prompt,
+                                                "aspect_ratio": ar,
+                                                "trial": st2.to_dict(),
+                                            },
+                                        )
+                                    )
+                                except ComfyExecutionError as e:
+                                    logger.error("comfy_execution_error rid=%s detail=%s", rid, e)
+                                    await q.put(("error", make_sse_error("UPSTREAM_IMAGE_ERROR", rid)))
+                                except Exception as e:
+                                    logger.exception("comfy_unexpected_error rid=%s err=%s", rid, e)
+                                    await q.put(("error", make_sse_error("UPSTREAM_IMAGE_ERROR", rid)))
+                        except QueueFullError as e:
+                            await q.put(
+                                (
+                                    "error",
+                                    make_sse_error(
+                                        "QUEUE_FULL",
+                                        rid,
+                                        extra={"retry_after_s": e.retry_after_s},
+                                    ),
+                                )
                             )
-                        )
-                    except ComfyExecutionError as e:
-                        logger.error("comfy_execution_error rid=%s detail=%s", rid, e)
-                        await q.put(("error", make_sse_error("UPSTREAM_IMAGE_ERROR", rid)))
-                    except Exception as e:
-                        logger.exception("comfy_unexpected_error rid=%s err=%s", rid, e)
-                        await q.put(("error", make_sse_error("UPSTREAM_IMAGE_ERROR", rid)))
-                    await q.put(None)
+                        finally:
+                            await q.put(None)
 
-                task = asyncio.create_task(run())
-                try:
-                    while True:
-                        item = await q.get()
-                        if item is None:
-                            break
-                        yield sse(item[0], item[1])
-                finally:
-                    task.cancel()
+                    task = asyncio.create_task(run())
+                    try:
+                        async for ev_name, ev_data in iter_queue_with_heartbeat(q, heartbeat_s=settings.sse_heartbeat_s):
+                            if await request.is_disconnected():
+                                return
+                            if ev_name == "__heartbeat__":
+                                yield ": heartbeat\n\n"
+                            else:
+                                yield sse(ev_name, ev_data)
+                    finally:
+                        task.cancel()
+        except TimeoutError:
+            logger.warning("chat_request_deadline_exceeded rid=%s deadline_s=%s", rid, settings.request_deadline_s)
+            yield sse("error", make_sse_error("REQUEST_TIMEOUT", rid))
         except Exception as e:
             logger.exception("chat_stream_internal_error rid=%s err=%s", rid, e)
             yield sse("error", make_sse_error("INTERNAL_ERROR", rid))

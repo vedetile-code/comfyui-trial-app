@@ -6,8 +6,10 @@ from typing import Any, Literal, Mapping
 from urllib.parse import urlparse
 
 EnvMode = Literal["development", "production"]
+RedisFailureMode = Literal["FAIL_CLOSED", "FAIL_OPEN"]
 
 _DEFAULT_DEV_ORIGINS = ("http://localhost:3000",)
+_DEFAULT_TRUSTED_PROXY_CIDRS = ("172.16.0.0/12", "127.0.0.1/32", "::1/128")
 
 
 def _parse_bool(raw: str | None, default: bool = False) -> bool:
@@ -34,6 +36,22 @@ def _parse_float(raw: str | None, default: float, name: str) -> float:
         raise ValueError(f"{name} must be a number") from exc
 
 
+def _parse_cidrs(raw: str | None) -> tuple[str, ...]:
+    if raw is None or not raw.strip():
+        return _DEFAULT_TRUSTED_PROXY_CIDRS
+    out: list[str] = []
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            net = ipaddress.ip_network(tok, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"TRUSTED_PROXY_CIDRS contains invalid CIDR {tok!r}") from exc
+        out.append(str(net))
+    return tuple(out) if out else _DEFAULT_TRUSTED_PROXY_CIDRS
+
+
 def is_loopback_url(url: str) -> bool:
     try:
         parsed = urlparse(url)
@@ -42,10 +60,11 @@ def is_loopback_url(url: str) -> bool:
         return False
     if not host:
         return False
-    if host in ("localhost", "127.0.0.1", "::1"):
+    if host in ("localhost", "localhost.localdomain"):
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        addr = ipaddress.ip_address(host)
+        return addr.is_loopback
     except ValueError:
         return False
 
@@ -88,13 +107,29 @@ class Settings:
     comfy_timeout: float
     comfy_auth_token: str
     trial_secret: str
+    trial_secret_previous: str
     trial_image_limit: int
     trial_chat_limit: int
     trial_subnet_multiplier: int
+    global_image_budget_per_day: int
+    subnet_chat_rpm: int
+    subnet_trial_rpm: int
+    pow_difficulty: int
     trust_proxy: bool
+    trusted_proxy_cidrs: tuple[str, ...]
+    trust_cf_connecting_ip: bool
     cookie_secure: bool
     cookie_cross_site: bool
     redis_url: str
+    redis_failure_mode: RedisFailureMode
+    memory_store_max_keys: int
+    web_concurrency: int
+    max_body_bytes: int
+    body_read_timeout_s: float
+    request_deadline_s: float
+    max_concurrent_images: int
+    max_image_queue_size: int
+    sse_heartbeat_s: float
     frontend_origins: tuple[str, ...]
     moderation_model: str
     age_verification_provider: str
@@ -115,13 +150,28 @@ class Settings:
             "comfy_timeout": self.comfy_timeout,
             "comfy_auth_token": _redact_secret(self.comfy_auth_token),
             "trial_secret": _redact_secret(self.trial_secret),
+            "trial_secret_previous": _redact_secret(self.trial_secret_previous),
             "trial_image_limit": self.trial_image_limit,
             "trial_chat_limit": self.trial_chat_limit,
             "trial_subnet_multiplier": self.trial_subnet_multiplier,
+            "global_image_budget_per_day": self.global_image_budget_per_day,
+            "subnet_chat_rpm": self.subnet_chat_rpm,
+            "subnet_trial_rpm": self.subnet_trial_rpm,
+            "pow_difficulty": self.pow_difficulty,
             "trust_proxy": self.trust_proxy,
+            "trusted_proxy_cidrs": list(self.trusted_proxy_cidrs),
+            "trust_cf_connecting_ip": self.trust_cf_connecting_ip,
             "cookie_secure": self.cookie_secure,
             "cookie_cross_site": self.cookie_cross_site,
             "redis_url": _redact_url(self.redis_url),
+            "redis_failure_mode": self.redis_failure_mode,
+            "memory_store_max_keys": self.memory_store_max_keys,
+            "web_concurrency": self.web_concurrency,
+            "max_body_bytes": self.max_body_bytes,
+            "request_deadline_s": self.request_deadline_s,
+            "max_concurrent_images": self.max_concurrent_images,
+            "max_image_queue_size": self.max_image_queue_size,
+            "sse_heartbeat_s": self.sse_heartbeat_s,
             "frontend_origins": list(self.frontend_origins),
             "moderation_stage2": "enabled" if self.moderation_model else "disabled",
             "age_verification_provider": self.age_verification_provider,
@@ -141,14 +191,25 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     if raw_origins_str is None:
         raw_origins = list(_DEFAULT_DEV_ORIGINS) if env_mode == "development" else []
     else:
-        raw_origins = [o.strip() for o in raw_origins_str.split(",") if o.strip()]
+        raw_origins = [o.strip().rstrip("/") for o in raw_origins_str.split(",") if o.strip()]
 
     trial_secret = (src.get("TRIAL_SECRET") or "").strip()
+    trial_secret_previous = (src.get("TRIAL_SECRET_PREVIOUS") or "").strip()
     redis_url = (src.get("REDIS_URL") or "").strip()
+    raw_failure_mode = (src.get("REDIS_FAILURE_MODE") or "FAIL_CLOSED").strip().upper()
+    if raw_failure_mode not in ("FAIL_CLOSED", "FAIL_OPEN"):
+        raise ValueError(f"REDIS_FAILURE_MODE must be 'FAIL_CLOSED' or 'FAIL_OPEN', got {raw_failure_mode!r}")
+    redis_failure_mode: RedisFailureMode = raw_failure_mode  # type: ignore[assignment]
+
     cookie_secure = _parse_bool(src.get("COOKIE_SECURE"), default=(env_mode == "production"))
     cookie_cross_site = _parse_bool(src.get("COOKIE_CROSS_SITE"), default=False)
     comfy_http_url = (src.get("COMFY_HTTP_URL") or "http://127.0.0.1:8188").strip().rstrip("/")
     comfy_auth_token = (src.get("COMFY_AUTH_TOKEN") or "").strip()
+    trusted_proxy_cidrs = _parse_cidrs(src.get("TRUSTED_PROXY_CIDRS"))
+    web_concurrency = _parse_int(src.get("WEB_CONCURRENCY"), 1, "WEB_CONCURRENCY")
+    pow_difficulty = _parse_int(src.get("POW_DIFFICULTY"), 0, "POW_DIFFICULTY")
+    if not (0 <= pow_difficulty <= 28):
+        raise ValueError("POW_DIFFICULTY must be between 0 and 28")
 
     if env_mode == "production":
         errors: list[str] = []
@@ -195,13 +256,29 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         comfy_timeout=_parse_float(src.get("COMFY_TIMEOUT"), 90.0, "COMFY_TIMEOUT"),
         comfy_auth_token=comfy_auth_token,
         trial_secret=trial_secret,
+        trial_secret_previous=trial_secret_previous,
         trial_image_limit=_parse_int(src.get("TRIAL_IMAGE_LIMIT"), 5, "TRIAL_IMAGE_LIMIT"),
         trial_chat_limit=_parse_int(src.get("TRIAL_CHAT_LIMIT"), 30, "TRIAL_CHAT_LIMIT"),
         trial_subnet_multiplier=_parse_int(src.get("TRIAL_SUBNET_MULTIPLIER"), 4, "TRIAL_SUBNET_MULTIPLIER"),
+        global_image_budget_per_day=_parse_int(src.get("GLOBAL_IMAGE_BUDGET_PER_DAY"), 500, "GLOBAL_IMAGE_BUDGET_PER_DAY"),
+        subnet_chat_rpm=_parse_int(src.get("SUBNET_CHAT_RPM"), 60, "SUBNET_CHAT_RPM"),
+        subnet_trial_rpm=_parse_int(src.get("SUBNET_TRIAL_RPM"), 120, "SUBNET_TRIAL_RPM"),
+        pow_difficulty=pow_difficulty,
         trust_proxy=_parse_bool(src.get("TRUST_PROXY"), default=False),
+        trusted_proxy_cidrs=trusted_proxy_cidrs,
+        trust_cf_connecting_ip=_parse_bool(src.get("TRUST_CF_CONNECTING_IP"), default=False),
         cookie_secure=cookie_secure,
         cookie_cross_site=cookie_cross_site,
         redis_url=redis_url,
+        redis_failure_mode=redis_failure_mode,
+        memory_store_max_keys=_parse_int(src.get("MEMORY_STORE_MAX_KEYS"), 50000, "MEMORY_STORE_MAX_KEYS"),
+        web_concurrency=web_concurrency,
+        max_body_bytes=_parse_int(src.get("MAX_BODY_BYTES"), 65536, "MAX_BODY_BYTES"),
+        body_read_timeout_s=_parse_float(src.get("BODY_READ_TIMEOUT_S"), 15.0, "BODY_READ_TIMEOUT_S"),
+        request_deadline_s=_parse_float(src.get("REQUEST_DEADLINE_S"), 180.0, "REQUEST_DEADLINE_S"),
+        max_concurrent_images=_parse_int(src.get("MAX_CONCURRENT_IMAGES"), 2, "MAX_CONCURRENT_IMAGES"),
+        max_image_queue_size=_parse_int(src.get("MAX_IMAGE_QUEUE_SIZE"), 20, "MAX_IMAGE_QUEUE_SIZE"),
+        sse_heartbeat_s=_parse_float(src.get("SSE_HEARTBEAT_S"), 15.0, "SSE_HEARTBEAT_S"),
         frontend_origins=origins,
         moderation_model=(src.get("MODERATION_MODEL") or "").strip(),
         age_verification_provider=(src.get("AGE_VERIFICATION_PROVIDER") or "none").strip().lower(),

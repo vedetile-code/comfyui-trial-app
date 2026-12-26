@@ -11,6 +11,8 @@ _SAFE_RID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 ERROR_MESSAGES: dict[str, str] = {
     "RATE_LIMITED": "Too many requests. Please wait a moment and try again.",
     "TRIAL_EXHAUSTED": "Free trial limit reached. Please wait for your quota to reset.",
+    "CAPACITY_REACHED": "Daily image generation capacity has been reached. Please try again later.",
+    "POW_REQUIRED": "Proof-of-work verification is required for this request.",
     "SAFETY_BLOCKED": "This request cannot be fulfilled under our safety policy.",
     "SAFETY_BLOCKED_MINORS": "Blocked: content sexualizing minors is never permitted.",
     "SAFETY_BLOCKED_REAL_PERSON": "Blocked: non-consensual or real-person likeness content is not permitted.",
@@ -46,7 +48,7 @@ _UPSTREAM_CODE_MAP: dict[str, str] = {
     "UPSTREAM_IMAGE_ERROR": "UPSTREAM_IMAGE_ERROR",
 }
 
-_ALLOWED_EXTRA_KEYS = frozenset({"reset_in_seconds", "kind", "retry_after"})
+_ALLOWED_EXTRA_KEYS = frozenset({"reset_in_seconds", "kind", "retry_after", "retry_after_s"})
 
 
 def generate_request_id() -> str:

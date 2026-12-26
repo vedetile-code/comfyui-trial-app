@@ -134,14 +134,19 @@ class AgeGate:
         secure: bool,
         cross_site: bool = False,
     ) -> None:
-        samesite = "none" if cross_site else "lax"
-        is_secure = True if cross_site else secure
-        response.set_cookie(
-            AGE_COOKIE_NAME,
-            token,
-            max_age=self.ttl_seconds,
-            httponly=True,
-            samesite=samesite,
-            secure=is_secure,
-            path="/",
-        )
+        if cross_site:
+            header_val = (
+                f"{AGE_COOKIE_NAME}={token}; Max-Age={self.ttl_seconds}; Path=/; "
+                "HttpOnly; Secure; SameSite=None; Partitioned"
+            )
+            response.raw_headers.append((b"set-cookie", header_val.encode("latin-1")))
+        else:
+            response.set_cookie(
+                AGE_COOKIE_NAME,
+                token,
+                max_age=self.ttl_seconds,
+                httponly=True,
+                samesite="lax",
+                secure=secure,
+                path="/",
+            )

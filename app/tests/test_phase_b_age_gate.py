@@ -26,7 +26,7 @@ async def _fake_stream_ok(messages, content_mode):
 async def test_r2_direct_post_unfiltered_without_token_downgrades_to_standard(monkeypatch):
     monkeypatch.setattr(main_mod.router, "stream_chat_or_tool", _fake_stream_ok)
     transport = ASGITransport(app=main_mod.app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers={"X-Device-FP": "test-fp"}) as client:
         r = await client.post(
             "/api/chat",
             json={
@@ -46,7 +46,7 @@ async def test_r2_direct_post_unfiltered_without_token_downgrades_to_standard(mo
 async def test_r2_valid_age_confirm_enables_unfiltered_mode(monkeypatch):
     monkeypatch.setattr(main_mod.router, "stream_chat_or_tool", _fake_stream_ok)
     transport = ASGITransport(app=main_mod.app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers={"X-Device-FP": "test-fp"}) as client:
         conf = await client.post("/api/age-confirm", json={"confirm18": True})
         assert conf.status_code == 200
         data = conf.json()
@@ -90,7 +90,7 @@ async def test_r2_tampered_expired_wrong_tid_and_bad_confirm_rejected(monkeypatc
     assert gate.verify_token("not-a-token", "tid-alpha", now=now + 10) is False
 
     transport = ASGITransport(app=main_mod.app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers={"X-Device-FP": "test-fp"}) as client:
         # confirm18=false rejected
         bad = await client.post("/api/age-confirm", json={"confirm18": False})
         assert bad.status_code == 400
