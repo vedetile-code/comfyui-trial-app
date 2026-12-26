@@ -28,6 +28,7 @@ from backend.limits import ImageJobQueue, MaxBodySizeMiddleware, QueueFullError,
 from backend.providers.comfy_client import ComfyClient, ComfyExecutionError, JobState
 from backend.providers.llm_router import LLMRouter
 from backend.security.age_gate import AGE_TTL_SECONDS, AgeGate, get_age_verification_provider
+from backend.security.headers import SecurityHeadersMiddleware
 from backend.security.image_store import ImageStore
 from backend.security.safety_guard import ContentMode, SafetyGuard
 from backend.security.trial_manager import (
@@ -46,7 +47,7 @@ origins = list(settings.frontend_origins)
 
 guard = SafetyGuard()
 trial = TrialManager(settings)
-age_gate = AgeGate(trial.secret)
+age_gate = AgeGate(trial.secret, previous_secret=trial.previous_secret)
 age_provider = get_age_verification_provider(settings.age_verification_provider)
 router = LLMRouter()
 comfy = ComfyClient(settings)
@@ -167,6 +168,7 @@ app.add_middleware(
     expose_headers=["X-Request-ID"],
 )
 app.add_middleware(RequestIDMiddleware)
+app.add_middleware(SecurityHeadersMiddleware, get_settings=lambda: settings)
 
 
 class Msg(BaseModel):

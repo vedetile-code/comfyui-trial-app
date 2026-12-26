@@ -67,14 +67,20 @@ def get_age_verification_provider(name: str) -> AgeVerificationProvider:
 class AgeGate:
     """Issues and verifies HMAC-SHA256 signed age_ok tokens bound to a trial ID (tid)."""
 
-    def __init__(self, secret: bytes, ttl_seconds: int = AGE_TTL_SECONDS) -> None:
+    def __init__(
+        self,
+        secret: bytes,
+        ttl_seconds: int = AGE_TTL_SECONDS,
+        previous_secret: bytes | None = None,
+    ) -> None:
         if not secret:
             raise ValueError("AgeGate requires a non-empty signing secret")
         self._secret = secret
+        self._previous_secret = previous_secret if previous_secret else None
         self.ttl_seconds = ttl_seconds
 
-    def _sign(self, payload: bytes) -> str:
-        return _b64e(hmac.new(self._secret, payload, hashlib.sha256).digest())
+    def _sign(self, payload: bytes, key: bytes | None = None) -> str:
+        return _b64e(hmac.new(key or self._secret, payload, hashlib.sha256).digest())
 
     def issue_token(self, tid: str, now: float | None = None) -> str:
         if not tid or not isinstance(tid, str):
@@ -95,8 +101,10 @@ class AgeGate:
         p64, sig = parts
         try:
             payload = _b64d(p64)
-            expected_sig = self._sign(payload)
-            if not hmac.compare_digest(sig, expected_sig):
+            sig_ok = hmac.compare_digest(sig, self._sign(payload, self._secret))
+            if not sig_ok and self._previous_secret is not None:
+                sig_ok = hmac.compare_digest(sig, self._sign(payload, self._previous_secret))
+            if not sig_ok:
                 return False
             data = json.loads(payload.decode("utf-8"))
         except Exception:
