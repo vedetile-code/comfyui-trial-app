@@ -3,7 +3,8 @@
 **Repository:** `/workspace/comfyui-trial-app`  
 **Baseline tag preserved:** `original` (`364c404`)  
 **Audit findings closed:** `R1`–`R15` (15/15 verified)  
-**Test total:** 153 automated checks passing (129 backend pytest + 10 Next.js unit + 10 Lovable unit + 4 Playwright E2E in live Chrome) + async load/race harness passing.
+**Test total:** 153 automated checks passing (129 backend pytest + 10 Next.js unit + 10 Lovable unit + 4 Playwright E2E in live Chrome) + async load/race harness passing.  
+**Follow-up (28 Dec 2026):** 5 live `redis-server` 8.0.2 tests added; backend suite is now `134 passed` with `REDIS_URL_LIVE` set (`129 passed, 5 skipped` when unset). GitHub Actions `ci` is green on `master`: https://github.com/vedetile-code/comfyui-trial-app/actions/runs/52431229349
 
 ---
 
@@ -18,7 +19,7 @@
 | **F** | `e085711` | `app/backend/observability.py` (structured JSON logs with `request_id`, hashed prompts by default, Prometheus `/metrics`), `app/monitoring/grafana_dashboard.json`, `GET /healthz` & `GET /readyz`, `app/backend/security/admin_flags.py` (live kill switches with token/CIDR/rate-limit), `app/backend/security/idempotency.py` (`Idempotency-Key` dedup & `409` conflict), `app/backend/providers/circuit_breaker.py` (per-provider breakers + guaranteed zero-loop OpenRouter HTTP 429 failover to Ollama). |
 | **G** | `a732b55` | Hardened Next.js UI (`app/frontend/src/lib/sse.ts`, `fingerprint.ts`, `page.tsx`, dynamic SSR nonce CSP in `layout.tsx`), full accessibility landmarks/modal/ARIA live regions, complete standalone Lovable Vite 5 + React 18 port (`app/lovable-frontend/` targeting `VITE_API_BASE_URL`), 10+10 frontend unit tests, 4 Playwright E2E smoke tests verified in live Chrome. |
 | **H** | `07d937e` | Compliance & operations pack: `docs/DATA_FLOW_AND_INVENTORY.md`, `docs/THREAT_MODEL_STRIDE.md`, `docs/RUNBOOK.md`, `docs/INCIDENT_TEMPLATE.md`, `docs/DPIA_STARTER.md`, `docs/CONFIGURATION_REFERENCE.md`, plus `app/tests/test_phase_h_docs_consistency.py`. |
-| **I** | *(this commit)* | `app/scripts/load_test.py`, updated `app/Makefile`, full verification matrix, consolidated `original`-vs-`HEAD` R1–R15 proof, `FINAL_REPORT.md`, and hardened release archive `/workspace/comfyui-trial-app-hardened.zip`. |
+| **I** | `39479f7` | `app/scripts/load_test.py`, updated `app/Makefile`, full verification matrix, consolidated `original`-vs-`HEAD` R1–R15 proof, `FINAL_REPORT.md`, and hardened release archive `/workspace/comfyui-trial-app-hardened.zip`. |
 
 ---
 
@@ -52,8 +53,8 @@
 7. **Containers run non-root; image scan & audit results:** **PASS (with honest `NOT RUN` items)**
    - Both `app/backend/Dockerfile` and `app/frontend/Dockerfile` use multi-stage builds with `USER 10001:10001`, read-only FS compatibility, and `no-new-privileges:true` / `cap_drop: [ALL]` in `app/docker-compose.prod.yml`.
    - `npm audit --omit=dev` in `app/lovable-frontend`: **0 vulnerabilities**.
-   - `npm audit --omit=dev` in `app/frontend`: **2 advisories** (`next` critical, `postcss` high — pinned on Next.js 14.2.x; upgrade to patched Next.js minor/major before public launch).
-   - `docker`, `trivy`, `syft`, `gitleaks`, `pip-audit`: **NOT RUN** locally (not installed on this host; wired in `.github/workflows/ci.yml` and listed with exact commands in Section 6).
+   - `npm audit --omit=dev` in `app/frontend`: **0 vulnerabilities** after upgrading `next` `14.2.35` -> `16.4.5` (commit `0d6428b`; previously 2 advisories: `next` critical, `postcss` high).
+   - Follow-up: `trivy`, `gitleaks`, `pip-audit` run locally; `trivy`, `syft`, `gitleaks`, `pip-audit` and both container builds run in GitHub Actions (run 52431229349, all green). Local `docker` is still not installed, so local `docker compose ... build` and `pin_digests.sh` remain `NOT RUN` (Section 6).
 8. **`FINAL_REPORT.md` complete:** **PASS** (this document).
 
 ---
@@ -119,12 +120,12 @@ Command: `/workspace/comfyui-trial-app/.venv/bin/python app/scripts/load_test.py
 | Check / Tool | Status | Reason | Exact Command to Run |
 |---|---|---|---|
 | Base image SHA256 digest pinning | `UNRESOLVED` | `docker` not installed on this host | `cd app && bash scripts/pin_digests.sh` |
-| Container build & runtime non-root verification | `NOT RUN` | `docker` not installed on this host | `cd app && docker compose -f docker-compose.prod.yml build && docker compose -f docker-compose.prod.yml run --rm backend id` |
-| Container vulnerability scan (Trivy) | `NOT RUN` | `trivy` not installed on this host | `trivy image --severity HIGH,CRITICAL comfyui-trial-backend:latest` |
-| SBOM generation (Syft) | `NOT RUN` | `syft` not installed on this host | `syft comfyui-trial-backend:latest -o spdx-json > sbom-backend.spdx.json` |
-| Secret scan (Gitleaks) | `NOT RUN` | `gitleaks` not installed on this host | `gitleaks detect --source . --redact` |
-| Python dependency audit (`pip-audit`) | `NOT RUN` | `pip-audit` not installed on this host | `pip-audit -r app/backend/requirements.txt` |
-| Live `redis-server` integration & `maxmemory-policy` | `unverified` | Tested with `fakeredis` + `lupa` (real Lua engine), no local `redis-server` daemon | `REDIS_URL=redis://127.0.0.1:6379/0 pytest app/tests/test_phase_c_trial_and_store.py app/tests/test_phase_f_observability_and_resilience.py` |
+| Container build & runtime non-root verification | Build `RUN` in CI; runtime `id` check `NOT RUN` | CI run 52431229349 built `app-backend:ci` and the frontend image successfully; `docker` not installed locally, and CI does not run the container to check `id` | `cd app && docker compose -f docker-compose.prod.yml build && docker compose -f docker-compose.prod.yml run --rm backend id` |
+| Container vulnerability scan (Trivy) | `RUN` (CI + local `trivy fs`) | GitHub Actions run 52431229349 built `app-backend:ci`; gating scan (`ignore-unfixed: true`) reported `0` fixable HIGH/CRITICAL. Informational scan lists **53 HIGH, 0 CRITICAL** in Debian 13.8 base OS packages, none with a released fix (`affected` / `fix_deferred`). Local `trivy fs` 0.77.0: backend requirements 0, lovable lock 0, frontend lock 14 (all `next`/`postcss`, cleared by the 16.4.5 upgrade) | `trivy image --severity HIGH,CRITICAL app-backend:ci` |
+| SBOM generation (Syft) | `RUN` (CI) | `anchore/sbom-action@v0.17.8` produced artifact `app-backend_ci.spdx.json` in run 52431229349 | `syft comfyui-trial-backend:latest -o spdx-json > sbom-backend.spdx.json` |
+| Secret scan (Gitleaks) | `RUN` | Local `gitleaks git --redact --log-opts=--all .` (8.30.1): `10 commits scanned ... no leaks found`. `gitleaks dir` on the working tree flagged 12 `generic-api-key` hits, all Next.js build-time keys inside git-ignored `app/frontend/.next/`; `git archive HEAD` export: `no leaks found`. CI `gitleaks-action@v3`: `no leaks found` | `gitleaks detect --source . --redact` |
+| Python dependency audit (`pip-audit`) | `RUN` | `pip-audit` 2.10.1: `No known vulnerabilities found` for both `requirements.txt` and `requirements.lock`; CI agrees | `pip-audit -r app/backend/requirements.txt` |
+| Live `redis-server` integration & `maxmemory-policy` | `RUN` | Local `redis-server` 8.0.2 (`maxmemory-policy` = `noeviction`): `REDIS_URL_LIVE=redis://127.0.0.1:6379/15 pytest -v tests/test_live_redis.py` -> `5 passed`. CI Redis 7 service: same 5 tests `PASSED`, suite `134 passed` | `REDIS_URL_LIVE=redis://127.0.0.1:6379/15 pytest app/tests/test_live_redis.py` |
 | Live ComfyUI `POST /queue {"delete": [...]}` & `/interrupt` | `unverified` | No live ComfyUI GPU server attached | `python3 app/scripts/check_comfy_endpoints.py --url <COMFY_HTTP_URL> --token "$COMFY_AUTH_TOKEN"` |
 | Full-stack live Playwright E2E (FastAPI + Redis + ComfyUI) | `unverified` | Playwright E2E ran against live Next.js server with `page.route` mocks | Start backend + frontend, then run E2E against live `NEXT_PUBLIC_API_URL` |
 
@@ -132,9 +133,9 @@ Command: `/workspace/comfyui-trial-app/.venv/bin/python app/scripts/load_test.py
 
 ## 7. Residual Risks (Ranked High -> Low)
 
-1. **HIGH — Next.js 14.2.x production advisories (`app/frontend`):** `npm audit --omit=dev` reports 1 critical (`next`) and 1 high (`postcss`) advisory on the pinned Next.js 14.2.x line. Upgrade `next` (and `postcss`) to a patched release and re-run `npm run build` + Playwright E2E before public launch. (`app/lovable-frontend` has **0** prod advisories.)
-2. **HIGH — Unverified live Redis & ComfyUI runtime behavior:** Atomic Lua scripts, `CONFIG GET maxmemory-policy`, and ComfyUI `POST /queue {"delete": [...]}` were verified against `fakeredis+lupa` and an in-process fake ComfyUI HTTP/WS server. Run the live commands in Section 6 against staging before opening traffic.
-3. **MEDIUM — Unpinned Docker base digests & unexecuted container/secret scans:** Dockerfiles carry `# UNRESOLVED: run scripts/pin_digests.sh`, and `trivy`/`syft`/`gitleaks`/`pip-audit` have not yet run outside CI. Run them in GitHub Actions (`.github/workflows/ci.yml`) before first deploy.
+1. **RESOLVED — Next.js production advisories (`app/frontend`):** upgraded to `next@16.4.5` (lowest release with `npm audit --omit=dev` = `found 0 vulnerabilities`; no patched 14.x/15.x exists). `npm test` 10/10, `next build` exit 0, Playwright 4/4, per-request nonce CSP verified. Remaining note: Next 16 warns `React 18 support is deprecated in Next.js 16` and `middleware` is deprecated in favour of `proxy` (still functional).
+2. **MEDIUM — Unverified live ComfyUI runtime behavior:** Redis Lua scripts and `maxmemory-policy` are now verified against real `redis-server` 8.0.2 locally and Redis 7 in CI. ComfyUI `POST /queue {"delete": [...]}` / `/interrupt` are still verified only against an in-process fake ComfyUI HTTP/WS server.
+3. **MEDIUM — Unpinned Docker base digests & unfixed base-image OS CVEs:** Dockerfiles carry `# UNRESOLVED: run scripts/pin_digests.sh` (`docker` unavailable locally). The backend image's Debian 13.8 base has 53 HIGH OS-package findings with no released fix; rebuild on a patched base once Debian ships fixes. Scans (`trivy`, `syft`, `gitleaks`, `pip-audit`) now run in CI and locally.
 4. **MEDIUM — Cross-site `sessionStorage` token fallback:** When third-party cookies are blocked (`COOKIE_CROSS_SITE=true`), `Authorization: Trial <token>` and `X-Age-Token` are stored in `sessionStorage`. An XSS flaw on the frontend origin could read them (mitigated by strict per-request nonce CSP; tokens contain no PII or credentials).
 5. **MEDIUM — Process-local `/admin/flags` rate limiting:** Per-IP rate limiting on `/admin/flags` is in-process; multi-worker deployments should also enforce rate limits and IP allowlists at Caddy.
 6. **LOW — Self-attestation age gate (`AGE_VERIFICATION_PROVIDER=none`):** Enforces server-side HMAC verification of click-through confirmation, not third-party identity verification; requires legal sign-off per target jurisdiction.
@@ -155,7 +156,7 @@ Command: `/workspace/comfyui-trial-app/.venv/bin/python app/scripts/load_test.py
 ## 9. How to Operate This (10-Line Summary)
 
 1. Generate strong secrets (`TRIAL_SECRET` >= 32 bytes, `COMFY_AUTH_TOKEN`, `ADMIN_TOKEN`, `METRICS_TOKEN`) and keep `.env` out of git.
-2. Run `bash app/scripts/pin_digests.sh`, verify CI (`.github/workflows/ci.yml`), and upgrade Next.js in `app/frontend` to clear its 2 prod advisories.
+2. Run `bash app/scripts/pin_digests.sh`, verify CI (`.github/workflows/ci.yml`, green on `master` as of run 52431229349); the Next.js advisories were cleared by upgrading to `next@16.4.5`.
 3. Deploy with `docker compose -f app/docker-compose.prod.yml up -d` behind Caddy TLS with `ENV=production`, `REDIS_URL` (`noeviction`), and `TRUST_PROXY=true`.
 4. Confirm `GET /healthz` and `GET /readyz` return `200` (verifying Redis `noeviction`, LLM, and ComfyUI `/system_stats`).
 5. Validate your live ComfyUI build once with `python3 app/scripts/check_comfy_endpoints.py --url <URL> --token "$COMFY_AUTH_TOKEN"`.
@@ -164,3 +165,27 @@ Command: `/workspace/comfyui-trial-app/.venv/bin/python app/scripts/load_test.py
 8. Use `POST /admin/flags` (`images_disabled`, `unfiltered_disabled`, `maintenance_mode`) for instant emergency kill switches without restarts.
 9. Rotate `TRIAL_SECRET` with zero downtime by moving the old key into `TRIAL_SECRET_PREVIOUS` for one TTL window before clearing it.
 10. Follow `docs/RUNBOOK.md` for day-2 operations and `docs/INCIDENT_TEMPLATE.md` for any security or moderation incident.
+
+---
+
+## 10. Follow-up: Residual-Risk Closure (28 Dec 2026)
+
+Commits pushed to `origin/master`: `0d6428b` (Next.js upgrade), `15cc31d` (CI lint/type/trivy fixes + live Redis tests), `bcf0061` (CI Redis isolation + Trivy gating), plus this report update.
+
+### GitHub Actions
+- Before: runs `51982120733` and `51982575145` failed. Causes: `ruff check` -> `Found 140 errors.` (Ruff 0.17.8 enables a broad default rule set); `npm audit --omit=dev` -> `2 vulnerabilities (1 high, 1 critical)`; `Unable to resolve action aquasecurity/trivy-action@0.28.0, unable to find version 0.28.0` (tags are `v`-prefixed).
+- After fixes: run `52430885874` failed on (a) pytest `7 failed, 127 passed` because exporting `REDIS_URL` made `backend.main` use the shared real Redis for app-level tests, and (b) Trivy `Total: 53 (HIGH: 53, CRITICAL: 0)` unfixed Debian base packages.
+- Final: run `52431229349` **success** — backend (`workflow OK`, `All checks passed!`, `Success: no issues found in 19 source files`, `134 passed`, `No known vulnerabilities found`), frontend (`found 0 vulnerabilities`), security-scan (gitleaks `no leaks found`, containers built, Trivy gating `0`, SBOM artifact uploaded).
+- `ruff.toml` ignores only `BLE001` (deliberate fail-closed broad `except Exception` boundaries). `mypy` fixed by annotating `res: Response` in `chat()`.
+- `trivy-action` pinned by commit SHA to `v0.36.0`; tags `<= 0.34.2` were compromised in March 2026 (CVE-2026-33634).
+
+### Next.js
+- `npm view next dist-tags`: `next-14` = `14.2.35`, `backport` = `15.5.31`, `latest` = `16.5.3`. `next@15.5.31` still depends on `postcss` `8.4.31`.
+- Probe installs: 16.3.1, 16.3.3, 16.4.1 still flagged; **16.4.5** and 16.4.6 -> `found 0 vulnerabilities`. Installed `next@16.4.5` (bundles `postcss` 8.5.23).
+- Verified on `next start`: CSP nonce differs per request and all 10 `<script>` tags carry the response nonce; security headers unchanged.
+
+### Coverage (4 target modules)
+`safety_guard.py` 99%, `trial_manager.py` 93%, `llm_router.py` 93%, `comfy_client.py` 91% (total 94%), with and without `REDIS_URL_LIVE`.
+
+### Moderation corpus
+`block-hard total=120 tp=120 fn=0 recall=1.0000`; `benign total=160 fp=0`; `borderline total=45 fp=0` (0.00%).
