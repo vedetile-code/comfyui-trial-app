@@ -34,7 +34,10 @@ jobs:
         run: mypy --ignore-missing-imports app/backend
       - name: Run pytest suite with live Redis
         env:
-          REDIS_URL: redis://127.0.0.1:6379/0
+          # REDIS_URL is intentionally NOT exported here: the app reads it at import
+          # time, so exporting it switches every app-level test onto the shared real
+          # Redis and breaks test isolation. Live-Redis coverage runs through the
+          # dedicated REDIS_URL_LIVE tests (tests/test_live_redis.py) instead.
           REDIS_URL_LIVE: redis://127.0.0.1:6379/15
         run: cd app && pytest -v tests/ --cov=backend --cov-report=term-missing
       - name: Python dependency audit (pip-audit)
@@ -75,7 +78,16 @@ jobs:
         with:
           image-ref: app-backend:ci
           severity: CRITICAL,HIGH
+          # Fail only on vulnerabilities that have a released fix; unfixed Debian
+          # base-image CVEs (status affected / fix_deferred) are reported in the log.
+          ignore-unfixed: true
           exit-code: "1"
+      - name: Report all HIGH/CRITICAL findings including unfixed (informational)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: app-backend:ci
+          severity: CRITICAL,HIGH
+          exit-code: "0"
       - name: Generate SBOM (Syft)
         uses: anchore/sbom-action@v0.17.8
         with:
