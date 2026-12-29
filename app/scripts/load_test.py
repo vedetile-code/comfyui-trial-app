@@ -45,11 +45,10 @@ os.environ.setdefault("GLOBAL_IMAGE_BUDGET_PER_DAY", "500")
 os.environ.setdefault("IMAGE_DELIVERY", "url")
 os.environ.setdefault("LOG_LEVEL", "ERROR")
 
-import httpx  # noqa: E402
-
-import backend.main as main_mod  # noqa: E402
-from backend.limits import ImageJobQueue  # noqa: E402
-from backend.security.trial_manager import TrialManager  # noqa: E402
+import backend.main as main_mod
+import httpx
+from backend.limits import ImageJobQueue
+from backend.security.trial_manager import TrialManager
 
 LEAK_PATTERNS = re.compile(
     r'(Traceback \(most recent call last\)|File "/|127\.0\.0\.1:\d+|'
