@@ -38,7 +38,7 @@ def validate_idempotency_key(raw: str | None) -> str | None:
 
 
 def _storage_key(identity: str, key: str) -> str:
-    digest = hashlib.sha256(f"{identity}:{key}".encode("utf-8")).hexdigest()[:32]
+    digest = hashlib.sha256(f"{identity}:{key}".encode()).hexdigest()[:32]
     return f"idem:{digest}"
 
 

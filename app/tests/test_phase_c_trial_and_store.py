@@ -3,13 +3,9 @@ import hashlib
 import logging
 import time
 
+import backend.main as main_mod
 import fakeredis.aioredis as fakeredis_aio
 import pytest
-from fastapi import Response
-from httpx import ASGITransport, AsyncClient
-from starlette.requests import Request
-
-import backend.main as main_mod
 from backend.config import load_settings
 from backend.security.trial_manager import (
     CapacityReached,
@@ -20,6 +16,9 @@ from backend.security.trial_manager import (
     TrialExhausted,
     TrialManager,
 )
+from fastapi import Response
+from httpx import ASGITransport, AsyncClient
+from starlette.requests import Request
 
 
 def _req(ip: str = "198.51.100.10", fp: str = "fp-1", cookie: str | None = None, auth: str | None = None) -> Request:
@@ -93,7 +92,7 @@ async def test_r3_fp_rotation_does_not_mint_fresh_quota_and_logs_anomaly(caplog)
     tm = TrialManager(cfg, backend=MemoryBackend())
 
     resp0 = Response()
-    tid, token = tm.ensure_tid_and_token(_req(), resp0)
+    _tid, token = tm.ensure_tid_and_token(_req(), resp0)
 
     with caplog.at_level(logging.WARNING, logger="backend.security.trial_manager"):
         # Rotate X-Device-FP on every call with the same tid + subnet
@@ -148,7 +147,7 @@ def _solve_pow(challenge: str, difficulty: int) -> str:
     n = 0
     while True:
         sol = str(n)
-        digest = hashlib.sha256(f"{challenge}:{sol}".encode("utf-8")).digest()
+        digest = hashlib.sha256(f"{challenge}:{sol}".encode()).digest()
         bits = 0
         for b in digest:
             if b == 0:
@@ -230,9 +229,11 @@ async def test_r9_memory_backend_cap_fails_closed_without_evicting_live_quotas(c
         assert ok is True and rem == 1
 
     # 6th new key MUST fail closed with ServerBusy and MUST NOT evict any live key
-    with caplog.at_level(logging.WARNING, logger="backend.security.trial_manager"):
-        with pytest.raises(ServerBusy):
-            await backend.consume("k:overflow", 2, t0 + 1, True, window=60)
+    with (
+        caplog.at_level(logging.WARNING, logger="backend.security.trial_manager"),
+        pytest.raises(ServerBusy),
+    ):
+        await backend.consume("k:overflow", 2, t0 + 1, True, window=60)
     assert any("memory_store_cap_reached" in rec.message for rec in caplog.records)
 
     # All 5 live keys are still intact with remaining=1

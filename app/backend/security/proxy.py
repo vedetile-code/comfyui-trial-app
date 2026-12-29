@@ -1,10 +1,10 @@
 import ipaddress
-from typing import Iterable, Sequence, Union
+from collections.abc import Iterable, Sequence
 
 from fastapi import Request
 
-IPAddr = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
-IPNet = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
+IPAddr = ipaddress.IPv4Address | ipaddress.IPv6Address
+IPNet = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
 def parse_trusted_cidrs(cidrs: Iterable[str]) -> tuple[IPNet, ...]:

@@ -1,8 +1,9 @@
 import ipaddress
 import logging
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, Mapping
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 EnvMode = Literal["development", "production"]

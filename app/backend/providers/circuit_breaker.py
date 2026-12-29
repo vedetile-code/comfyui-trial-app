@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from enum import Enum
-from typing import Callable
 
 from backend.observability import circuit_state
 
@@ -61,8 +61,11 @@ class CircuitBreaker:
 
     @property
     def state(self) -> CircuitState:
-        if self._state == CircuitState.OPEN and self._opened_at is not None:
-            if (self._clock() - self._opened_at) >= self.recovery_timeout_s:
+        if (
+            self._state == CircuitState.OPEN
+            and self._opened_at is not None
+            and (self._clock() - self._opened_at) >= self.recovery_timeout_s
+        ):
                 self._state = CircuitState.HALF_OPEN
                 self._half_open_in_flight = False
                 self._publish_metric()

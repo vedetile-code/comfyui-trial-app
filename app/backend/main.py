@@ -5,8 +5,9 @@ import logging
 import random
 import re
 import time
-from contextlib import asynccontextmanager
-from typing import Literal, Sequence
+from collections.abc import Sequence
+from contextlib import asynccontextmanager, suppress
+from typing import Literal
 
 from dotenv import load_dotenv
 
@@ -25,7 +26,12 @@ from backend.errors import (
     make_sse_error,
     map_upstream_code,
 )
-from backend.limits import ImageJobQueue, MaxBodySizeMiddleware, QueueFullError, iter_queue_with_heartbeat
+from backend.limits import (
+    ImageJobQueue,
+    MaxBodySizeMiddleware,
+    QueueFullError,
+    iter_queue_with_heartbeat,
+)
 from backend.observability import (
     MetricsMiddleware,
     comfy_seconds,
@@ -44,7 +50,11 @@ from backend.providers.circuit_breaker import CircuitOpenError
 from backend.providers.comfy_client import ComfyClient, ComfyExecutionError, JobState
 from backend.providers.llm_router import LLMRouter
 from backend.security.admin_flags import AdminFlagsStore
-from backend.security.age_gate import AGE_TTL_SECONDS, AgeGate, get_age_verification_provider
+from backend.security.age_gate import (
+    AGE_TTL_SECONDS,
+    AgeGate,
+    get_age_verification_provider,
+)
 from backend.security.headers import SecurityHeadersMiddleware
 from backend.security.idempotency import IdempotencyStore, validate_idempotency_key
 from backend.security.image_store import ImageStore
@@ -88,12 +98,12 @@ STREAM_MOD_WINDOW_CHARS = 600
 # Strip client-supplied tool-call/think markup and system-override markers from incoming history
 _HISTORY_TAG_BLOCK_RE = re.compile(
     r"<(?:tool_call|think)\b[^>]*>.*?</(?:tool_call|think)>",
-    re.I | re.S,
+    re.IGNORECASE | re.DOTALL,
 )
-_HISTORY_STRAY_TAG_RE = re.compile(r"</?(?:tool_call|think)\b[^>]*>", re.I)
+_HISTORY_STRAY_TAG_RE = re.compile(r"</?(?:tool_call|think)\b[^>]*>", re.IGNORECASE)
 _HISTORY_SYSTEM_MARKER_RE = re.compile(
     r"(?:\[\s*SYSTEM\s*\]|<<\s*/?SYS\s*>>|<\|(?:system|im_start\|system|im_end)\|>|^\s*###\s*System\s*:)",
-    re.I | re.M,
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -128,9 +138,8 @@ def verify_csrf_and_origin(request: Request, allowed_origins: Sequence[str] | No
     if raw_origin and raw_origin not in allowed:
         return JSONResponse(make_sse_error("ORIGIN_FORBIDDEN", rid), status_code=403)
 
-    if sec_fetch_site == "cross-site":
-        if not raw_origin or raw_origin not in allowed:
-            return JSONResponse(make_sse_error("ORIGIN_FORBIDDEN", rid), status_code=403)
+    if sec_fetch_site == "cross-site" and (not raw_origin or raw_origin not in allowed):
+        return JSONResponse(make_sse_error("ORIGIN_FORBIDDEN", rid), status_code=403)
 
     return None
 
@@ -512,7 +521,7 @@ async def chat(body: ChatRequest, request: Request):
         except PowRequired as e:
             err_payload = make_sse_error("POW_REQUIRED", rid)
             err_payload["pow"] = {"challenge": e.challenge, "difficulty": e.difficulty}
-            res = JSONResponse(err_payload, status_code=428)
+            res: Response = JSONResponse(err_payload, status_code=428)
             copy_cookies(tmp, res)
             return res
         except ServerBusy as e:
@@ -524,9 +533,10 @@ async def chat(body: ChatRequest, request: Request):
 
     # R2 + Phase F: Server-side age gate + unfiltered_disabled kill switch
     effective_mode: ContentMode = body.content_mode
-    if effective_mode == "unfiltered_18_plus":
-        if flags.unfiltered_disabled or not existing_tid or not age_gate.is_verified(request, existing_tid):
-            effective_mode = "standard"
+    if effective_mode == "unfiltered_18_plus" and (
+        flags.unfiltered_disabled or not existing_tid or not age_gate.is_verified(request, existing_tid)
+    ):
+        effective_mode = "standard"
 
     _, ident, net_digest = trial.identity_for_tid(tid, request)
 
@@ -749,12 +759,10 @@ async def chat(body: ChatRequest, request: Request):
                             if removed:
                                 refunds_total.inc()
                         except asyncio.CancelledError:
-                            try:
+                            with suppress(Exception):
                                 removed = await asyncio.wait_for(refund_task, timeout=5.0)
                                 if removed:
                                     refunds_total.inc()
-                            except Exception:
-                                pass
                             raise
 
                     async def cb(v: int, m: int) -> None:
@@ -931,16 +939,12 @@ async def chat(body: ChatRequest, request: Request):
                     finally:
                         watcher.cancel()
                         if not task.done():
-                            try:
+                            with suppress(Exception):
                                 if await request.is_disconnected():
                                     client_disconnected = True
-                            except Exception:
-                                pass
                             task.cancel()
-                        try:
+                        with suppress(Exception):
                             await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=6.0)
-                        except Exception:
-                            pass
             completed_cleanly = True
         except TimeoutError:
             logger.warning("chat_request_deadline_exceeded", extra={"deadline_s": settings.request_deadline_s})

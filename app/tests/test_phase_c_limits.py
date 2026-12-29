@@ -1,15 +1,14 @@
 import asyncio
 import json
 
-import pytest
-from fastapi import FastAPI, Request
-from httpx import ASGITransport, AsyncClient
-
 import backend.main as main_mod
+import pytest
 from backend.config import load_settings
 from backend.errors import RequestIDMiddleware
 from backend.limits import ImageJobQueue, MaxBodySizeMiddleware, QueueFullError
 from backend.security.trial_manager import MemoryBackend, TrialManager
+from fastapi import FastAPI, Request
+from httpx import ASGITransport, AsyncClient
 
 
 def _parse_sse(raw: str) -> list[tuple[str, dict]]:

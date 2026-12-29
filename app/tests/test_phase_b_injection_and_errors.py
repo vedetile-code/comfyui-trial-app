@@ -2,12 +2,11 @@ import json
 import re
 import time
 
-import pytest
-from httpx import ASGITransport, AsyncClient
-
 import backend.main as main_mod
+import pytest
 from backend.providers.comfy_client import ComfyExecutionError
 from backend.providers.llm_router import TagExtractor
+from httpx import ASGITransport, AsyncClient
 
 
 def _parse_sse(raw: str) -> list[tuple[str, dict]]:
@@ -187,12 +186,12 @@ async def test_r4_tool_prompt_moderated_before_tool_start(monkeypatch):
 @pytest.mark.asyncio
 async def test_r10_sse_errors_never_leak_internals(monkeypatch):
     leak_patterns = [
-        re.compile(r"trycloudflare", re.I),
-        re.compile(r"https?://", re.I),
+        re.compile(r"trycloudflare", re.IGNORECASE),
+        re.compile(r"https?://", re.IGNORECASE),
         re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"),
-        re.compile(r"/home/|/workspace/|/usr/|backend/main\.py", re.I),
-        re.compile(r"Traceback", re.I),
-        re.compile(r"internal-gpu\.corp\.local", re.I),
+        re.compile(r"/home/|/workspace/|/usr/|backend/main\.py", re.IGNORECASE),
+        re.compile(r"Traceback", re.IGNORECASE),
+        re.compile(r"internal-gpu\.corp\.local", re.IGNORECASE),
     ]
 
     async def llm_upstream_err(messages, content_mode):
@@ -269,7 +268,13 @@ async def test_r1_chat_self_harm_support_path_no_llm_call(monkeypatch):
 
 
 def test_r10_errors_helpers():
-    from backend.errors import make_sse_error, map_upstream_code, sanitize_request_id, set_request_id, get_request_id
+    from backend.errors import (
+        get_request_id,
+        make_sse_error,
+        map_upstream_code,
+        sanitize_request_id,
+        set_request_id,
+    )
 
     tok = set_request_id("custom-rid-123")
     assert get_request_id() == "custom-rid-123"

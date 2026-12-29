@@ -8,9 +8,11 @@ import struct
 import time
 import uuid
 import zlib
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 import httpx
 import websockets
@@ -79,7 +81,7 @@ def validate_png_bytes(
     if ihdr_crc_actual != ihdr_crc_expected:
         raise ComfyValidationError("PNG IHDR CRC mismatch.")
 
-    width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", data[16:29])
+    width, height, _bit_depth, _color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", data[16:29])
     if width <= 0 or height <= 0:
         raise ComfyValidationError("PNG IHDR has non-positive dimensions.")
     if width > MAX_PNG_DIMENSION or height > MAX_PNG_DIMENSION or (width * height) > MAX_PNG_PIXELS:
@@ -280,7 +282,7 @@ class ComfyClient:
                             )
                     try:
                         frame = await asyncio.wait_for(ws.recv(), timeout=wait)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         continue
                     except PayloadTooBig as e:
                         raise ComfyValidationError(f"ComfyUI WebSocket frame exceeded max_size ({ws_max_size}).") from e
@@ -348,10 +350,8 @@ class ComfyClient:
                 try:
                     await asyncio.shield(cleanup_task)
                 except asyncio.CancelledError:
-                    try:
+                    with suppress(Exception):
                         await asyncio.wait_for(cleanup_task, timeout=5.0)
-                    except Exception:
-                        pass
                     raise
 
     async def generate_image(

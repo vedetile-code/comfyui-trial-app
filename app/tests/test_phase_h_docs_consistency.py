@@ -36,9 +36,7 @@ def _is_env_reader(func: ast.expr) -> bool:
     if isinstance(func, ast.Attribute):
         if func.attr == "getenv":
             return True
-        if func.attr == "get":
-            return True
-        return False
+        return func.attr == "get"
     if isinstance(func, ast.Name):
         return func.id == "getenv" or func.id.startswith("_env")
     return False

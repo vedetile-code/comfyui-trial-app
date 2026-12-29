@@ -1,6 +1,5 @@
-from starlette.requests import Request
-
 from backend.security.proxy import extract_client_ip, parse_trusted_cidrs, subnet_for_ip
+from starlette.requests import Request
 
 TRUSTED = parse_trusted_cidrs(["172.16.0.0/12", "127.0.0.1/32", "::1/128", "10.0.0.0/8"])
 

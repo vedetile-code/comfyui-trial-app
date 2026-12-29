@@ -6,18 +6,16 @@ import struct
 import time
 import uuid
 import zlib
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+import backend.main as main_mod
 import fakeredis.aioredis
 import pytest
 import pytest_asyncio
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
-from httpx import ASGITransport, AsyncClient
-
-import backend.main as main_mod
 from backend.config import load_settings
 from backend.limits import ImageJobQueue
 from backend.providers.comfy_client import (
@@ -29,7 +27,15 @@ from backend.providers.comfy_client import (
 )
 from backend.security.image_store import ImageStore, MemoryImageStore, RedisImageStore
 from backend.security.trial_manager import MemoryBackend, TrialManager
-
+from fastapi import (
+    FastAPI,
+    Header,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from httpx import ASGITransport, AsyncClient
 
 # ---------------------------------------------------------------------------
 # PNG builder helpers
@@ -165,7 +171,7 @@ def build_fake_comfy_app(state: FakeComfyState) -> FastAPI:
             if ws is None:
                 return
             scen = state.scenario
-            try:
+            with suppress(Exception):
                 if scen == "slow_pending":
                     state.queue_pending.append([1, prompt_id])
                     state.prompt_queued_evt.set()
@@ -179,7 +185,7 @@ def build_fake_comfy_app(state: FakeComfyState) -> FastAPI:
                     state.started_executing_evt.set()
                     try:
                         await asyncio.wait_for(state.cancel_evt.wait(), timeout=10.0)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         pass
                     return
 
@@ -228,10 +234,7 @@ def build_fake_comfy_app(state: FakeComfyState) -> FastAPI:
                 elif scen == "non_png_bytes":
                     await ws.send_bytes(hdr + b"\xff\xd8\xff\xe0" + b"JFIF" * 20)
                     await ws.send_json({"type": "executing", "data": {"prompt_id": prompt_id, "node": None}})
-            except Exception:
-                pass
-            finally:
-                state.queue_running = [item for item in state.queue_running if item[1] != prompt_id]
+            state.queue_running = [item for item in state.queue_running if item[1] != prompt_id]
 
         t = asyncio.create_task(_drive())
         state.active_tasks.append(t)
@@ -271,10 +274,8 @@ class RunningFakeComfy:
         for t in self.state.active_tasks:
             t.cancel()
         self._server.should_exit = True
-        try:
+        with suppress(Exception):
             await asyncio.wait_for(self._task, timeout=3.0)
-        except Exception:
-            pass
         self._sock.close()
 
 

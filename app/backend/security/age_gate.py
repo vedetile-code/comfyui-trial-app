@@ -117,9 +117,7 @@ class AgeGate:
             return False
         exp = data.get("exp")
         ts = time.time() if now is None else now
-        if not isinstance(exp, (int, float)) or exp <= ts:
-            return False
-        return True
+        return not (not isinstance(exp, (int, float)) or exp <= ts)
 
     def extract_token(self, request: Request) -> str | None:
         header_val = request.headers.get(AGE_HEADER_NAME)

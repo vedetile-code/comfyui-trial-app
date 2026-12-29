@@ -1,0 +1,12 @@
+# Ruff configuration for the ComfyUI trial app.
+#
+# Ruff >= 0.16 enables a broad default rule set (style, pyupgrade, flake8-blind-except, ...).
+# CI installs the latest ruff, so the rule set is pinned here explicitly.
+#
+# BLE001 (blind `except Exception`) is ignored deliberately: the backend uses broad
+# catches as fail-closed / fallback boundaries (config parsing, Redis init and refund
+# fallbacks, token and age-gate validation, upstream JSON parsing, error sanitisation).
+# Narrowing them would let unexpected exception types escape into client-visible errors.
+# `try/except/pass` cleanup paths were converted to `contextlib.suppress` instead.
+[lint]
+ignore = ["BLE001"]

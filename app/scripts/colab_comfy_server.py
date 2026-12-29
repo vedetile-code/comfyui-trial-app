@@ -14,6 +14,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import suppress
 from typing import Any
 
 import httpx
@@ -162,15 +163,11 @@ def create_proxy_app(
                         if exc is not None and not isinstance(exc, (WebSocketDisconnect, websockets.exceptions.ConnectionClosed)):
                             raise exc
         except Exception:
-            try:
+            with suppress(Exception):
                 await websocket.close(code=1011)
-            except Exception:
-                pass
         else:
-            try:
+            with suppress(Exception):
                 await websocket.close()
-            except Exception:
-                pass
 
     @app.api_route(
         "/{full_path:path}",

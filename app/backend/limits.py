@@ -2,8 +2,9 @@ import asyncio
 import json
 import math
 from collections import deque
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -96,7 +97,7 @@ class MaxBodySizeMiddleware:
                     msg = await asyncio.wait_for(receive(), timeout=self.body_read_timeout_s)
                 else:
                     msg = await receive()
-            except asyncio.TimeoutError as exc:
+            except TimeoutError as exc:
                 raise _BodyReadTimeout() from exc
 
             if msg["type"] == "http.request":
@@ -220,7 +221,7 @@ async def iter_queue_with_heartbeat(
     while True:
         try:
             item = await asyncio.wait_for(q.get(), timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             yield ("__heartbeat__", None)
             continue
         if item is None:

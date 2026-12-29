@@ -9,20 +9,19 @@ import struct
 import zlib
 from pathlib import Path
 
+import backend.main as main_mod
 import httpx
 import pytest
 import uvicorn
 import websockets
 import yaml
-from fastapi import FastAPI, Request, WebSocket
-from fastapi.responses import JSONResponse
-from httpx import ASGITransport, AsyncClient
-
-import backend.main as main_mod
 from backend.config import load_settings
 from backend.security.age_gate import AgeGate
 from backend.security.image_store import ImageStore, MemoryImageStore
 from backend.security.trial_manager import TrialManager
+from fastapi import FastAPI, Request, WebSocket
+from fastapi.responses import JSONResponse
+from httpx import ASGITransport, AsyncClient
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 APP_ROOT = Path(__file__).resolve().parents[1]
@@ -195,7 +194,7 @@ async def test_r12_dual_key_rotation_end_to_end(monkeypatch):
     monkeypatch.setattr(main_mod, "image_store", img_v1)
 
     png_bytes = _make_valid_png()
-    image_id, signed_url = await img_v1.store_and_sign(png_bytes)
+    _image_id, signed_url = await img_v1.store_and_sign(png_bytes)
 
     transport = ASGITransport(app=main_mod.app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:

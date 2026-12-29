@@ -13,10 +13,8 @@ import fakeredis.aioredis
 import httpx
 
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
-import pytest
-from httpx import ASGITransport, AsyncClient
-
 import backend.main as main_mod
+import pytest
 from backend.config import load_settings
 from backend.errors import set_request_id
 from backend.observability import (
@@ -28,11 +26,16 @@ from backend.observability import (
     hash_prompt,
     normalize_metric_path,
 )
-from backend.providers.circuit_breaker import CircuitBreaker, CircuitOpenError, CircuitState
+from backend.providers.circuit_breaker import (
+    CircuitBreaker,
+    CircuitOpenError,
+    CircuitState,
+)
 from backend.providers.llm_router import LLMRouter, TagExtractor
 from backend.security.admin_flags import AdminFlagsStore
 from backend.security.idempotency import IdempotencyStore, validate_idempotency_key
 from backend.security.trial_manager import RedisBackend, TrialManager
+from httpx import ASGITransport, AsyncClient
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 GRAFANA_PATH = REPO_ROOT / "app" / "monitoring" / "grafana_dashboard.json"

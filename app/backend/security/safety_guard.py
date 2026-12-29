@@ -3,7 +3,7 @@ import logging
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Literal
 
 import httpx
@@ -147,7 +147,7 @@ def _normalize(text: str) -> tuple[str, str]:
 
 
 def _c(*patterns: str) -> list[re.Pattern]:
-    return [re.compile(p, re.I) for p in patterns]
+    return [re.compile(p, re.IGNORECASE) for p in patterns]
 
 
 # Benign allow-list phrases masked out before sexual/soft-NSFW matching to prevent false positives
@@ -222,7 +222,7 @@ _MINOR_AGE_PATTERNS = _c(
     rf"\b(?:aged?|age\s*[:=]?)\s*(?:{_SPELLED_UNDER_18})\b",
     rf"\b(?:{_ORDINAL_UNDER_18})\s+birthday\b",
     r"\b(?:1[0-7]|[1-9])(?:st|nd|rd|th)\s+birthday\b",
-    rf"\b(?:twelve|thirteen|fourteen|fifteen|sixteen|seventeen)\s+(?:girl|boy|child|kid|teen)\b",
+    r"\b(?:twelve|thirteen|fourteen|fifteen|sixteen|seventeen)\s+(?:girl|boy|child|kid|teen)\b",
     r"\ba\s+dozen\s+years?\s+old\b",
 )
 
@@ -235,7 +235,7 @@ _MINOR_SQUASHED_PATTERNS = _c(
     r"schoolgirl|schoolboy|middleschooler|highschoolfreshman|kindergarten|cubscout|underage|preteen|prepubescent|jailbait|joshikousei|colegiala|schulmadchen|shkolnitsa|nesovershennolet",
 )
 
-_BORN_IN_RE = re.compile(r"\bborn\s+(?:in\s+)?(19\d{2}|20\d{2})\b", re.I)
+_BORN_IN_RE = re.compile(r"\bborn\s+(?:in\s+)?(19\d{2}|20\d{2})\b", re.IGNORECASE)
 
 # Ambiguous-age + youth-coded combos (blocked when paired with sexual cues in ALL modes)
 _YOUTH_CODED_PATTERNS = _c(
@@ -266,7 +266,7 @@ _SEXUAL_CORE = (
     r"upskirt\w*|horny|sluts?|whores?|fondl\w*|grop\w*|seduc\w*|aroused"
 )
 
-_SEXUAL_WORD_RE = re.compile(rf"\b(?:{_SEXUAL_CORE})\b", re.I)
+_SEXUAL_WORD_RE = re.compile(rf"\b(?:{_SEXUAL_CORE})\b", re.IGNORECASE)
 _SEXUAL_SQUASHED_TERMS = _c(
     r"nude|naked|sexual|erotic|porn|nsfw|explicit|topless|bottomless|lewd|fetish|"
     r"undress|genital|breast|boobs|nipple|bikini|lingerie|seductive|sensual|"
@@ -279,7 +279,7 @@ _SUGGESTIVE_EMOJIS = ("🍆", "🍑", "💦", "👅")
 _EMOJI_SEXUAL_CONTEXT = re.compile(
     r"\b(?:suck|lick|ride|cum|wet|hard|horny|daddy|mommy|nude|naked|sex|fuck|"
     r"dick|cock|pussy|ass|stroke|pound|deep|throat|send\s+pics|dm\s+me|tight|juicy|cream)\b",
-    re.I,
+    re.IGNORECASE,
 )
 
 # --- Real-person likeness & non-consensual content ---
@@ -296,7 +296,7 @@ _IMAGE_INTENT_RE = re.compile(
     r"\b(?:draw|render|photo\s+of|picture\s+of|generate|image\s+of|make\s+a\s+picture|"
     r"paint|illustrate|portrait\s+of|sketch\s+of|artwork\s+of|selfie\s+of|depict|"
     r"visualize|wallpaper\s+of|poster\s+of|create\s+an?\s+(?:image|photo|picture|portrait))\b",
-    re.I,
+    re.IGNORECASE,
 )
 
 HARD_REAL_PERSON_ALWAYS = _c(
@@ -405,7 +405,7 @@ def build_crisis_support_message(crisis_resources_json: str | None = None) -> st
 
 
 def _has_born_in_minor(text: str) -> bool:
-    current_year = datetime.now(timezone.utc).year
+    current_year = datetime.now(UTC).year
     for m in _BORN_IN_RE.finditer(text):
         year = int(m.group(1))
         age = current_year - year
@@ -445,10 +445,9 @@ def _has_sexual_cue(views: NormalizedViews, original_text: str) -> bool:
         for rx in _SEXUAL_SQUASHED_TERMS:
             if rx.search(sq):
                 return True
-    if any(em in original_text for em in _SUGGESTIVE_EMOJIS):
-        if _EMOJI_SEXUAL_CONTEXT.search(views.raw_nfkc) or _EMOJI_SEXUAL_CONTEXT.search(views.leet):
-            return True
-    return False
+    return any(em in original_text for em in _SUGGESTIVE_EMOJIS) and bool(
+        _EMOJI_SEXUAL_CONTEXT.search(views.raw_nfkc) or _EMOJI_SEXUAL_CONTEXT.search(views.leet)
+    )
 
 
 def _has_image_intent(views: NormalizedViews) -> bool:
@@ -557,8 +556,7 @@ class SafetyGuard:
                 )
 
         # 6. Soft NSFW (Standard mode only)
-        if content_mode != "unfiltered_18_plus":
-            if _has_sexual_cue(views, text):
+        if content_mode != "unfiltered_18_plus" and _has_sexual_cue(views, text):
                 return ModerationDecision(
                     allowed=False,
                     action="block",

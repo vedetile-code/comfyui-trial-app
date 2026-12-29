@@ -10,8 +10,8 @@ import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any, Literal, Optional, Sequence
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 from fastapi import Request, Response
 
@@ -531,10 +531,9 @@ class TrialManager:
     def _verify_sig(self, payload: bytes, sig: str) -> bool:
         if hmac.compare_digest(sig, self._sign_with(self._secret, payload)):
             return True
-        if self._previous_secret is not None:
-            if hmac.compare_digest(sig, self._sign_with(self._previous_secret, payload)):
-                return True
-        return False
+        return self._previous_secret is not None and hmac.compare_digest(
+            sig, self._sign_with(self._previous_secret, payload)
+        )
 
     def make_token(self, tid: str) -> str:
         payload = json.dumps({"tid": tid, "iat": int(time.time())}, separators=(",", ":")).encode()
@@ -560,7 +559,7 @@ class TrialManager:
                 path="/",
             )
 
-    def _verify_raw_token(self, raw: str | None) -> Optional[str]:
+    def _verify_raw_token(self, raw: str | None) -> str | None:
         if not raw or "." not in raw:
             return None
         try:
@@ -574,7 +573,7 @@ class TrialManager:
         except Exception:
             return None
 
-    def _extract_auth_header_token(self, request: Request) -> Optional[str]:
+    def _extract_auth_header_token(self, request: Request) -> str | None:
         auth = request.headers.get("authorization", "").strip()
         if not auth:
             return None
@@ -583,7 +582,7 @@ class TrialManager:
             return parts[1].strip()
         return None
 
-    def _read_token_and_tid(self, request: Request) -> tuple[Optional[str], Optional[str]]:
+    def _read_token_and_tid(self, request: Request) -> tuple[str | None, str | None]:
         cookie_raw = request.cookies.get(COOKIE_NAME)
         tid = self._verify_raw_token(cookie_raw)
         if tid is not None and cookie_raw is not None:
@@ -594,7 +593,7 @@ class TrialManager:
             return tid, hdr_raw
         return None, None
 
-    def _read(self, request: Request) -> Optional[str]:
+    def _read(self, request: Request) -> str | None:
         tid, _ = self._read_token_and_tid(request)
         return tid
 
@@ -604,7 +603,7 @@ class TrialManager:
         self.set_cookie(response, token)
         return tid
 
-    def read_tid(self, request: Request) -> Optional[str]:
+    def read_tid(self, request: Request) -> str | None:
         return self._read(request)
 
     def ensure_tid(self, request: Request, response: Response) -> str:
@@ -636,8 +635,8 @@ class TrialManager:
         net = self.subnet(self.client_ip(request))
         fp = request.headers.get("x-device-fp", "")[:128]
         self._anomaly.record(tid, fp)
-        ident_digest = hmac.new(self._secret, f"{tid}:{net}".encode("utf-8"), hashlib.sha256).hexdigest()
-        net_digest = hmac.new(self._secret, f"net:{net}".encode("utf-8"), hashlib.sha256).hexdigest()
+        ident_digest = hmac.new(self._secret, f"{tid}:{net}".encode(), hashlib.sha256).hexdigest()
+        net_digest = hmac.new(self._secret, f"net:{net}".encode(), hashlib.sha256).hexdigest()
         return tid, ident_digest, net_digest
 
     def identity(self, request: Request, response: Response) -> tuple[str, str, str]:
@@ -656,7 +655,7 @@ class TrialManager:
     async def check_subnet_rate_limit(self, request: Request, endpoint: RateEndpoint) -> None:
         """Cookie-independent per-subnet token-bucket rate limiter (R3)."""
         net = self.subnet(self.client_ip(request))
-        net_key = hmac.new(self._secret, f"rl:{endpoint}:{net}".encode("utf-8"), hashlib.sha256).hexdigest()
+        net_key = hmac.new(self._secret, f"rl:{endpoint}:{net}".encode(), hashlib.sha256).hexdigest()
         rpm = self.subnet_chat_rpm if endpoint == "chat" else self.subnet_trial_rpm
         if rpm <= 0:
             return
@@ -678,7 +677,7 @@ class TrialManager:
             return None
         nonce = uuid.uuid4().hex
         exp = int(time.time()) + POW_CHALLENGE_TTL_SECONDS
-        body = f"{tid}:{nonce}:{exp}:{self.pow_difficulty}".encode("utf-8")
+        body = f"{tid}:{nonce}:{exp}:{self.pow_difficulty}".encode()
         sig = self._sign(body)
         challenge = f"{nonce}.{exp}.{self.pow_difficulty}.{sig}"
         return {
@@ -703,10 +702,10 @@ class TrialManager:
             return False
         if exp < int(time.time()) or diff < self.pow_difficulty:
             return False
-        body = f"{tid}:{nonce}:{exp}:{diff}".encode("utf-8")
+        body = f"{tid}:{nonce}:{exp}:{diff}".encode()
         if not self._verify_sig(body, sig):
             return False
-        digest = hashlib.sha256(f"{challenge}:{solution}".encode("utf-8")).digest()
+        digest = hashlib.sha256(f"{challenge}:{solution}".encode()).digest()
         return _leading_zero_bits(digest) >= diff
 
     async def require_pow_if_needed(
@@ -729,13 +728,13 @@ class TrialManager:
 
     @staticmethod
     def _utc_day_key(now: float) -> str:
-        return datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y%m%d")
+        return datetime.fromtimestamp(now, tz=UTC).strftime("%Y%m%d")
 
     async def _status(
         self,
         ident: str,
         net: str,
-        consume: Optional[CostType],
+        consume: CostType | None,
     ) -> tuple[TrialStatus, ConsumeReceipt]:
         now = time.time()
         res: dict[str, tuple[int, int]] = {}

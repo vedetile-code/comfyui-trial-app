@@ -1,12 +1,16 @@
 import json
 import os
 import time
-from typing import AsyncGenerator
+from collections.abc import AsyncGenerator
 
 import httpx
 
 from backend.config import Settings
-from backend.observability import estimate_tokens, llm_estimated_tokens_total, llm_first_token_seconds
+from backend.observability import (
+    estimate_tokens,
+    llm_estimated_tokens_total,
+    llm_first_token_seconds,
+)
 from backend.providers.circuit_breaker import CircuitBreaker
 
 VISUAL_TOOL = {
@@ -344,65 +348,67 @@ class LLMRouter:
         started = time.monotonic()
         saw_first = False
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                async with client.stream("POST", f"{self.ollama_url}/api/chat", json=payload) as r:
-                    if r.status_code != 200:
-                        body = (await r.aread()).decode("utf-8", "ignore")[:300]
-                        low = body.lower()
-                        if r.status_code == 400 and "tools" in low and use_tools:
-                            yield {"type": "retry", "reason": "tools"}
-                            return
-                        if r.status_code == 400 and "think" in low and use_think:
-                            yield {"type": "retry", "reason": "think"}
-                            return
-                        if r.status_code == 404:
-                            yield _err("MODEL_NOT_FOUND", f"Model not found. Run: ollama pull {self.ollama_model}")
-                            return
-                        yield _err("UPSTREAM_ERROR", f"Ollama HTTP {r.status_code}: {body}")
+            async with (
+                httpx.AsyncClient(timeout=self.timeout) as client,
+                client.stream("POST", f"{self.ollama_url}/api/chat", json=payload) as r,
+            ):
+                if r.status_code != 200:
+                    body = (await r.aread()).decode("utf-8", "ignore")[:300]
+                    low = body.lower()
+                    if r.status_code == 400 and "tools" in low and use_tools:
+                        yield {"type": "retry", "reason": "tools"}
                         return
-                    async for line in r.aiter_lines():
-                        if not line.strip():
-                            continue
-                        try:
-                            obj = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if obj.get("error"):
-                            yield _err("UPSTREAM_ERROR", str(obj["error"]))
-                            return
-                        m = obj.get("message") or {}
-                        if m.get("thinking"):
-                            if not saw_first:
+                    if r.status_code == 400 and "think" in low and use_think:
+                        yield {"type": "retry", "reason": "think"}
+                        return
+                    if r.status_code == 404:
+                        yield _err("MODEL_NOT_FOUND", f"Model not found. Run: ollama pull {self.ollama_model}")
+                        return
+                    yield _err("UPSTREAM_ERROR", f"Ollama HTTP {r.status_code}: {body}")
+                    return
+                async for line in r.aiter_lines():
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get("error"):
+                        yield _err("UPSTREAM_ERROR", str(obj["error"]))
+                        return
+                    m = obj.get("message") or {}
+                    if m.get("thinking"):
+                        if not saw_first:
+                            llm_first_token_seconds.labels(provider="ollama").observe(time.monotonic() - started)
+                            saw_first = True
+                        llm_estimated_tokens_total.labels(provider="ollama", direction="output").inc(
+                            estimate_tokens(str(m["thinking"]))
+                        )
+                        yield {"type": "thinking", "text": m["thinking"]}
+                    for tc in m.get("tool_calls") or []:
+                        fn = tc.get("function") or {}
+                        args = fn.get("arguments") or {}
+                        if isinstance(args, str):
+                            try:
+                                args = json.loads(args)
+                            except Exception:
+                                args = {}
+                        if not saw_first:
+                            llm_first_token_seconds.labels(provider="ollama").observe(time.monotonic() - started)
+                            saw_first = True
+                        yield {"type": "tool_call", "name": fn.get("name", ""), "arguments": args}
+                    if m.get("content"):
+                        for ev in ext.feed(m["content"]):
+                            if not saw_first and ev["type"] in ("token", "thinking", "tool_call"):
                                 llm_first_token_seconds.labels(provider="ollama").observe(time.monotonic() - started)
                                 saw_first = True
-                            llm_estimated_tokens_total.labels(provider="ollama", direction="output").inc(
-                                estimate_tokens(str(m["thinking"]))
-                            )
-                            yield {"type": "thinking", "text": m["thinking"]}
-                        for tc in m.get("tool_calls") or []:
-                            fn = tc.get("function") or {}
-                            args = fn.get("arguments") or {}
-                            if isinstance(args, str):
-                                try:
-                                    args = json.loads(args)
-                                except Exception:
-                                    args = {}
-                            if not saw_first:
-                                llm_first_token_seconds.labels(provider="ollama").observe(time.monotonic() - started)
-                                saw_first = True
-                            yield {"type": "tool_call", "name": fn.get("name", ""), "arguments": args}
-                        if m.get("content"):
-                            for ev in ext.feed(m["content"]):
-                                if not saw_first and ev["type"] in ("token", "thinking", "tool_call"):
-                                    llm_first_token_seconds.labels(provider="ollama").observe(time.monotonic() - started)
-                                    saw_first = True
-                                if ev["type"] in ("token", "thinking"):
-                                    llm_estimated_tokens_total.labels(provider="ollama", direction="output").inc(
-                                        estimate_tokens(str(ev.get("text") or ""))
-                                    )
-                                yield ev
-                        if obj.get("done"):
-                            break
+                            if ev["type"] in ("token", "thinking"):
+                                llm_estimated_tokens_total.labels(provider="ollama", direction="output").inc(
+                                    estimate_tokens(str(ev.get("text") or ""))
+                                )
+                            yield ev
+                    if obj.get("done"):
+                        break
             for ev in ext.flush():
                 if not saw_first and ev["type"] in ("token", "thinking", "tool_call"):
                     llm_first_token_seconds.labels(provider="ollama").observe(time.monotonic() - started)
@@ -439,65 +445,67 @@ class LLMRouter:
         started = time.monotonic()
         saw_first = False
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                async with client.stream("POST", f"{self.or_url}/chat/completions", json=payload, headers=headers) as r:
-                    if r.status_code == 429:
-                        # CRITICAL INVARIANT: NEVER retry HTTP 429 from OpenRouter in a loop.
-                        self.openrouter_breaker.record_failure(trip_immediately=True)
-                        yield _err("UPSTREAM_RATE_LIMITED", "OpenRouter rate limit reached.")
+            async with (
+                httpx.AsyncClient(timeout=self.timeout) as client,
+                client.stream("POST", f"{self.or_url}/chat/completions", json=payload, headers=headers) as r,
+            ):
+                if r.status_code == 429:
+                    # CRITICAL INVARIANT: NEVER retry HTTP 429 from OpenRouter in a loop.
+                    self.openrouter_breaker.record_failure(trip_immediately=True)
+                    yield _err("UPSTREAM_RATE_LIMITED", "OpenRouter rate limit reached.")
+                    return
+                if r.status_code != 200:
+                    body = (await r.aread()).decode("utf-8", "ignore")[:300]
+                    self.openrouter_breaker.record_failure()
+                    yield _err("UPSTREAM_ERROR", f"OpenRouter HTTP {r.status_code}: {body}")
+                    return
+                async for line in r.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if not raw or raw == "[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get("error"):
+                        e = obj["error"]
+                        is_429 = isinstance(e, dict) and e.get("code") == 429
+                        code = "UPSTREAM_RATE_LIMITED" if is_429 else "UPSTREAM_ERROR"
+                        self.openrouter_breaker.record_failure(trip_immediately=is_429)
+                        yield _err(code, str(e.get("message", e)) if isinstance(e, dict) else str(e))
                         return
-                    if r.status_code != 200:
-                        body = (await r.aread()).decode("utf-8", "ignore")[:300]
-                        self.openrouter_breaker.record_failure()
-                        yield _err("UPSTREAM_ERROR", f"OpenRouter HTTP {r.status_code}: {body}")
-                        return
-                    async for line in r.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        raw = line[5:].strip()
-                        if not raw or raw == "[DONE]":
-                            continue
-                        try:
-                            obj = json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
-                        if obj.get("error"):
-                            e = obj["error"]
-                            is_429 = isinstance(e, dict) and e.get("code") == 429
-                            code = "UPSTREAM_RATE_LIMITED" if is_429 else "UPSTREAM_ERROR"
-                            self.openrouter_breaker.record_failure(trip_immediately=is_429)
-                            yield _err(code, str(e.get("message", e)) if isinstance(e, dict) else str(e))
-                            return
-                        for ch in obj.get("choices") or []:
-                            d = ch.get("delta") or {}
-                            reasoning = d.get("reasoning") or d.get("reasoning_content")
-                            if reasoning:
-                                if not saw_first:
-                                    llm_first_token_seconds.labels(provider="openrouter").observe(time.monotonic() - started)
+                    for ch in obj.get("choices") or []:
+                        d = ch.get("delta") or {}
+                        reasoning = d.get("reasoning") or d.get("reasoning_content")
+                        if reasoning:
+                            if not saw_first:
+                                llm_first_token_seconds.labels(provider="openrouter").observe(time.monotonic() - started)
+                                saw_first = True
+                            llm_estimated_tokens_total.labels(provider="openrouter", direction="output").inc(
+                                estimate_tokens(str(reasoning))
+                            )
+                            yield {"type": "thinking", "text": reasoning}
+                        if d.get("content"):
+                            for ev in ext.feed(d["content"]):
+                                if not saw_first and ev["type"] in ("token", "thinking", "tool_call"):
+                                    llm_first_token_seconds.labels(provider="openrouter").observe(
+                                        time.monotonic() - started
+                                    )
                                     saw_first = True
-                                llm_estimated_tokens_total.labels(provider="openrouter", direction="output").inc(
-                                    estimate_tokens(str(reasoning))
-                                )
-                                yield {"type": "thinking", "text": reasoning}
-                            if d.get("content"):
-                                for ev in ext.feed(d["content"]):
-                                    if not saw_first and ev["type"] in ("token", "thinking", "tool_call"):
-                                        llm_first_token_seconds.labels(provider="openrouter").observe(
-                                            time.monotonic() - started
-                                        )
-                                        saw_first = True
-                                    if ev["type"] in ("token", "thinking"):
-                                        llm_estimated_tokens_total.labels(provider="openrouter", direction="output").inc(
-                                            estimate_tokens(str(ev.get("text") or ""))
-                                        )
-                                    yield ev
-                            for tc in d.get("tool_calls") or []:
-                                slot = acc.setdefault(tc.get("index", 0), {"name": "", "args": ""})
-                                fn = tc.get("function") or {}
-                                if fn.get("name"):
-                                    slot["name"] += fn["name"]
-                                if fn.get("arguments"):
-                                    slot["args"] += fn["arguments"]
+                                if ev["type"] in ("token", "thinking"):
+                                    llm_estimated_tokens_total.labels(provider="openrouter", direction="output").inc(
+                                        estimate_tokens(str(ev.get("text") or ""))
+                                    )
+                                yield ev
+                        for tc in d.get("tool_calls") or []:
+                            slot = acc.setdefault(tc.get("index", 0), {"name": "", "args": ""})
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                slot["name"] += fn["name"]
+                            if fn.get("arguments"):
+                                slot["args"] += fn["arguments"]
             for ev in ext.flush():
                 if not saw_first and ev["type"] in ("token", "thinking", "tool_call"):
                     llm_first_token_seconds.labels(provider="openrouter").observe(time.monotonic() - started)

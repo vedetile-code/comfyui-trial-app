@@ -1,6 +1,6 @@
 import logging
-import pytest
 
+import pytest
 from backend.config import is_loopback_url, load_settings, log_redacted_summary
 
 

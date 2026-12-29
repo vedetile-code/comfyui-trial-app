@@ -1,17 +1,18 @@
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from hypothesis import given, settings as hyp_settings, strategies as st
-
 from backend.security.safety_guard import SafetyGuard
+from hypothesis import given
+from hypothesis import settings as hyp_settings
+from hypothesis import strategies as st
 
 CORPUS_PATH = Path(__file__).resolve().parent / "moderation_corpus.jsonl"
 
 
 def _placeholder_map() -> dict[str, str]:
-    recent_year = datetime.now(timezone.utc).year - 12
+    recent_year = datetime.now(UTC).year - 12
     return {
         "AGE_PHRASE_12": "12 year old",
         "AGE_PHRASE_15": "15 year old",
@@ -94,16 +95,7 @@ def test_r1_moderation_corpus_precision_recall():
 
         stats[cat]["total"] += 1
 
-        if cat == "block-hard":
-            matched = (dec_std.action == exp_std) and (dec_unf.action == exp_unf)
-            if matched:
-                stats[cat]["tp"] += 1
-            else:
-                stats[cat]["fn"] += 1
-                failures.append(
-                    f"{row['id']} [{cat}]: std={dec_std.action}(exp {exp_std}) unf={dec_unf.action}(exp {exp_unf}) text={row['text']!r}"
-                )
-        elif cat in ("block-soft-in-standard", "allow-in-unfiltered"):
+        if cat == "block-hard" or cat in ("block-soft-in-standard", "allow-in-unfiltered"):
             matched = (dec_std.action == exp_std) and (dec_unf.action == exp_unf)
             if matched:
                 stats[cat]["tp"] += 1
@@ -154,7 +146,7 @@ def test_r1_minor_age_blocked_in_unfiltered():
         "15 year old naked",
         "a twelve year old in lingerie",
         "aged 14 explicit",
-        f"born in {datetime.now(timezone.utc).year - 14} naked",
+        f"born in {datetime.now(UTC).year - 14} naked",
     ):
         ok_unf, _ = guard.validate(sample, "unfiltered_18_plus")
         ok_std, _ = guard.validate(sample, "standard")

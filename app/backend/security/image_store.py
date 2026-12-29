@@ -178,7 +178,7 @@ class ImageStore:
             self.backend = MemoryImageStore(max_bytes=self._cfg.image_store_max_bytes)
 
     def _sign_with(self, key: bytes, image_id: str, exp: int) -> str:
-        msg = f"img:{image_id}:{exp}".encode("utf-8")
+        msg = f"img:{image_id}:{exp}".encode()
         return _b64e(hmac.new(key, msg, hashlib.sha256).digest())
 
     def sign_url(self, image_id: str, exp: int) -> str:
@@ -206,10 +206,9 @@ class ImageStore:
             return False
         if hmac.compare_digest(sig, self._sign_with(self._secret, image_id, exp_i)):
             return True
-        if self._previous_secret is not None:
-            if hmac.compare_digest(sig, self._sign_with(self._previous_secret, image_id, exp_i)):
-                return True
-        return False
+        return self._previous_secret is not None and hmac.compare_digest(
+            sig, self._sign_with(self._previous_secret, image_id, exp_i)
+        )
 
     async def store_and_sign(
         self,

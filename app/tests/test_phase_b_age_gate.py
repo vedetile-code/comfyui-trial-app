@@ -1,10 +1,9 @@
 import json
 import time
 
+import backend.main as main_mod
 import pytest
 from httpx import ASGITransport, AsyncClient
-
-import backend.main as main_mod
 
 
 def _parse_sse(raw: str) -> list[tuple[str, dict]]:
